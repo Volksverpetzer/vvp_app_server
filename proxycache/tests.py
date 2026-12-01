@@ -1281,6 +1281,50 @@ class PodcastFeedTest(TestCase):
         self.assertIsNone(_content_html("  \n "))
         self.assertIsNone(_content_html(None))
 
+    def test_parse_html_description_without_content_encoded(self):
+        from proxycache.services.podcast_feed import parse_podcast_feed
+
+        # Spotify for Creators (anchor.fm, the Mimikama feed) has no
+        # content:encoded and puts the show notes as HTML into <description>.
+        xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" version="2.0">
+  <channel>
+    <item>
+      <title>#54 Tommentar der Woche</title>
+      <description><![CDATA[<p>Erwin &amp; der ORF.</p><p>Newsletter<br><a href="https://example.com/nl">https://example.com/nl</a></p><p></p>
+]]></description>
+      <guid>anchor-1</guid>
+      <enclosure url="https://audio.example.com/ep54.mp3" type="audio/mpeg" length="1"/>
+    </item>
+  </channel>
+</rss>
+"""
+        episode = parse_podcast_feed(xml)[0]
+        # The HTML becomes the show notes for the episode screen ...
+        self.assertEqual(
+            episode["content_html"],
+            '<p>Erwin &amp; der ORF.</p><p>Newsletter<br><a href="https://example.com/nl">'
+            "https://example.com/nl</a></p><p></p>",
+        )
+        # ... and the card gets the same text without tags or entities.
+        self.assertEqual(
+            episode["description"],
+            "Erwin & der ORF.\n\nNewsletter\nhttps://example.com/nl",
+        )
+
+    def test_plain_description_with_angle_bracket_is_left_alone(self):
+        from proxycache.services.podcast_feed import parse_podcast_feed
+
+        # A Podigee-style plain-text description is never treated as HTML,
+        # even when it contains a "<".
+        xml = PODCAST_FEED_XML.replace(
+            b"Beschreibung der Folge.\n</description>",
+            b"Preis &lt; 5 Euro, a&lt;b und c&gt;d.</description>",
+        )
+        first = parse_podcast_feed(xml)[0]
+        self.assertEqual(first["description"], "Preis < 5 Euro, a<b und c>d.")
+        self.assertTrue(first["content_html"].startswith("<p>Beschreibung der Folge."))
+
     def test_parse_naive_pubdate_is_treated_as_utc(self):
         from proxycache.services.podcast_feed import parse_podcast_feed
 
