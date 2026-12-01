@@ -1,4 +1,5 @@
 import os
+import re
 from datetime import timezone as datetime_timezone
 from email.utils import parsedate_to_datetime
 
@@ -24,6 +25,39 @@ def get_feed_url() -> str:
 
 
 ITUNES_NS = "{http://www.itunes.com/dtds/podcast-1.0.dtd}"
+CONTENT_NS = "{http://purl.org/rss/1.0/modules/content/}"
+
+# Podigee keeps single line breaks in the show notes as raw newlines inside a
+# paragraph (e.g. one per link in the outro), which HTML would collapse into
+# one line. A newline right after a closing block tag or right before a block
+# tag only separates blocks and stays as it is.
+_BLOCK_TAGS = r"(?:p|div|ul|ol|li|h[1-6]|blockquote|pre|table|tr|td|th|br|hr)"
+_NEWLINE = re.compile(
+    rf"(?P<before></{_BLOCK_TAGS}>|<{_BLOCK_TAGS}[^>]*>)?"
+    r"[ \t]*\r?\n\s*"
+    rf"(?P<after></?{_BLOCK_TAGS}\b)?",
+    re.IGNORECASE,
+)
+
+
+def _newline_to_br(match: re.Match) -> str:
+    before = match.group("before") or ""
+    after = match.group("after") or ""
+    if before or after:
+        return f"{before}\n{after}"
+    return "<br>"
+
+
+def _content_html(raw: str | None) -> str | None:
+    """The full show notes (content:encoded) as HTML, or None if missing.
+
+    <description> only holds Podigee's plain-text intro; the sources and
+    links are only in content:encoded.
+    """
+    html = (raw or "").strip()
+    if not html:
+        return None
+    return _NEWLINE.sub(_newline_to_br, html)
 
 
 def _parse_duration(raw: str | None) -> int | None:
@@ -77,6 +111,7 @@ def parse_podcast_feed(content: bytes) -> list[dict]:
                 "id": (item.findtext("guid") or "").strip() or audio_url,
                 "title": (item.findtext("title") or "").strip(),
                 "description": (item.findtext("description") or "").strip(),
+                "content_html": _content_html(item.findtext(f"{CONTENT_NS}encoded")),
                 "published_at": published_at,
                 "link": (item.findtext("link") or "").strip() or None,
                 "audio_url": audio_url,
