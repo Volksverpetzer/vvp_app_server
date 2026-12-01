@@ -1,3 +1,16 @@
+# [1.8.1](https://github.com/Volksverpetzer/vvp_app_server/compare/v1.8.0...v1.8.1) (2026-12-01)
+
+
+### Changes
+
+* **Podcast feed** — `/proxy/podcastFeed` now also returns each episode's full show notes (sources, links, outro) as HTML in a new `content_html` field, taken from the RSS `content:encoded`. Podigee's `<description>` only holds the plain-text intro, which stays in `description` for the feed card and older app versions. Line breaks inside a paragraph become `<br>`; `content_html` is `null` when an episode has none. The app shows it in [vvp_app#834](https://github.com/Volksverpetzer/vvp_app/pull/834) ([#115](https://github.com/Volksverpetzer/vvp_app_server/pull/115))
+
+
+### Chores
+
+* **Dependencies** — coverage 7.18.0 (glob patterns in `[run] source`, report fixes; our config doesn't use either), plus transitive patch/minor updates: cyclonedx-python-lib 11.13.0, filelock 4.3.2, fonttools 4.69.1, packaging 26.4, platformdirs 4.14.9, python-discovery 1.9.8, virtualenv 21.15.14
+
+
 # [1.8.0](https://github.com/Volksverpetzer/vvp_app_server/compare/v1.7.9...v1.8.0) (2026-11-24)
 
 
