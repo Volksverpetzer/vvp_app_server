@@ -1312,6 +1312,15 @@ class PodcastFeedTest(TestCase):
             "Erwin & der ORF.\n\nNewsletter\nhttps://example.com/nl",
         )
 
+    def test_html_to_text_line_breaks(self):
+        from proxycache.services.podcast_feed import _html_to_text
+
+        # Every form of <br>, attributes included, becomes a line break
+        self.assertEqual(
+            _html_to_text('<p>a<br>b<br/>c<br />d<BR class="x">e</p>'),
+            "a\nb\nc\nd\ne",
+        )
+
     def test_plain_description_with_angle_bracket_is_left_alone(self):
         from proxycache.services.podcast_feed import parse_podcast_feed
 

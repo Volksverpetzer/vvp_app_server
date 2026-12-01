@@ -68,7 +68,7 @@ _HTML_TAG = re.compile(
     r"</?(?:p|br|a|strong|b|em|i|u|ul|ol|li|div|span|h[1-6]|blockquote)\b[^>]*>",
     re.IGNORECASE,
 )
-_LINE_BREAK = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_LINE_BREAK = re.compile(r"<br\b[^>]*>", re.IGNORECASE)
 _BLOCK_END = re.compile(r"</(?:p|div|li|h[1-6]|blockquote)>", re.IGNORECASE)
 _BLANK_LINES = re.compile(r"\n[ \t]*\n(?:[ \t]*\n)+")
 
