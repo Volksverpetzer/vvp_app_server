@@ -1,4 +1,5 @@
 import json
+import time
 from functools import wraps
 from typing import Any, Callable, Optional
 
@@ -9,20 +10,49 @@ from django.http import HttpRequest, JsonResponse
 default_cache = caches["default"]
 persistent_cache = caches["persistent"]
 
+# The DB copy is stored as {_EXPIRES_AT: <unix time or None>, "value": ...},
+# so a value read back from the DB (after a restart, or in a worker that
+# didn't write it) is kept in memory only for the time it has left. Without
+# it, memory would keep the value for its own default timeout (one day).
+_EXPIRES_AT = "__cache_utils_expires_at__"
+
+# Memory TTL for DB entries written before the expiry was stored: their
+# remaining TTL is unknown, so memory keeps them briefly and reads the DB
+# again, where they expire on time.
+LEGACY_MEMORY_TTL = 60
+
+
+def _now() -> float:
+    return time.time()
+
 
 def cache_get(key: str, default: Any = None) -> Any:
-    val = default_cache.get(key, default)
+    val = default_cache.get(key)
     if val is not None:
         return val
-    val = persistent_cache.get(key, default)
-    if val is not None:
-        default_cache.set(key, val)
+    stored = persistent_cache.get(key)
+    if stored is None:
+        return default
+    if isinstance(stored, dict) and _EXPIRES_AT in stored:
+        val = stored["value"]
+        expires_at = stored[_EXPIRES_AT]
+        if expires_at is None:
+            memory_timeout = None  # stored without a timeout: never expires
+        else:
+            memory_timeout = expires_at - _now()
+            if memory_timeout <= 0:
+                return default
+    else:
+        val = stored
+        memory_timeout = LEGACY_MEMORY_TTL
+    default_cache.set(key, val, memory_timeout)
     return val
 
 
 def cache_set(key: str, value: Any, timeout: Optional[int] = None) -> None:
+    expires_at = None if timeout is None else _now() + timeout
     default_cache.set(key, value, timeout)
-    persistent_cache.set(key, value, timeout)
+    persistent_cache.set(key, {_EXPIRES_AT: expires_at, "value": value}, timeout)
 
 
 def cache_response(key_fn: Callable[..., str], timeout: int):
