@@ -1181,7 +1181,7 @@ class BlueskyFeedAccountTest(TestCase):
 
 
 PODCAST_FEED_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
-<rss xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" version="2.0">
+<rss xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:content="http://purl.org/rss/1.0/modules/content/" version="2.0">
   <channel>
     <title>Volksverpetzer - der Podcast</title>
     <image>
@@ -1194,6 +1194,14 @@ PODCAST_FEED_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
       <pubDate>Fri, 26 Jun 2026 04:00:00 +0000</pubDate>
       <link>https://volksverpetzer.podigee.io/25-folge-24</link>
       <guid isPermaLink="false">abc123</guid>
+      <content:encoded>
+        <![CDATA[
+<p>Beschreibung der Folge.</p>
+<p>Quellen: <a href="https://example.com/quelle">https://example.com/quelle</a></p>
+<p>Outro
+Spenden: <a href="https://example.com/spenden">https://example.com/spenden</a>
+App: <a href="https://example.com/app">https://example.com/app</a></p>]]>
+      </content:encoded>
       <itunes:image href="https://example.com/episode.png"/>
       <enclosure url="https://audio.example.com/ep24.mp3" type="audio/mpeg" length="1"/>
       <itunes:duration>3539</itunes:duration>
@@ -1233,6 +1241,19 @@ class PodcastFeedTest(TestCase):
         self.assertEqual(first["id"], "abc123")
         self.assertEqual(first["title"], "Folge 24: Testfolge")
         self.assertEqual(first["description"], "Beschreibung der Folge.")
+        # Full show notes from content:encoded; newlines inside a paragraph
+        # become <br>, the ones between blocks are kept as they are.
+        self.assertEqual(
+            first["content_html"],
+            "<p>Beschreibung der Folge.</p>\n"
+            '<p>Quellen: <a href="https://example.com/quelle">'
+            "https://example.com/quelle</a></p>\n"
+            "<p>Outro<br>"
+            'Spenden: <a href="https://example.com/spenden">'
+            "https://example.com/spenden</a><br>"
+            'App: <a href="https://example.com/app">'
+            "https://example.com/app</a></p>",
+        )
         self.assertEqual(first["published_at"], "2026-06-26T04:00:00+00:00")
         self.assertEqual(first["link"], "https://volksverpetzer.podigee.io/25-folge-24")
         self.assertEqual(first["audio_url"], "https://audio.example.com/ep24.mp3")
@@ -1242,6 +1263,23 @@ class PodcastFeedTest(TestCase):
         second = episodes[1]
         self.assertEqual(second["duration"], 3723)
         self.assertEqual(second["image_url"], "https://example.com/channel.png")
+        # No content:encoded: the app falls back to the plain description
+        self.assertIsNone(second["content_html"])
+
+    def test_content_html_keeps_blank_lines(self):
+        from proxycache.services.podcast_feed import _content_html
+
+        # Between blocks the whitespace is left exactly as it is
+        self.assertEqual(_content_html("<p>a</p>\n\n<p>b</p>"), "<p>a</p>\n\n<p>b</p>")
+        # Inside a paragraph each newline is one <br>, so a blank line stays
+        self.assertEqual(_content_html("<p>a\n\nb\r\nc</p>"), "<p>a<br><br>b<br>c</p>")
+        # A newline after an inline tag is inside the paragraph too
+        self.assertEqual(
+            _content_html('<p><a href="x">x</a>\nApp</p>'),
+            '<p><a href="x">x</a><br>App</p>',
+        )
+        self.assertIsNone(_content_html("  \n "))
+        self.assertIsNone(_content_html(None))
 
     def test_parse_naive_pubdate_is_treated_as_utc(self):
         from proxycache.services.podcast_feed import parse_podcast_feed
