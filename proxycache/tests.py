@@ -1324,15 +1324,31 @@ class PodcastFeedTest(TestCase):
     def test_plain_description_with_angle_bracket_is_left_alone(self):
         from proxycache.services.podcast_feed import parse_podcast_feed
 
-        # A Podigee-style plain-text description is never treated as HTML,
-        # even when it contains a "<".
-        xml = PODCAST_FEED_XML.replace(
-            b"Beschreibung der Folge.\n</description>",
-            b"Preis &lt; 5 Euro, a&lt;b und c&gt;d.</description>",
-        )
-        first = parse_podcast_feed(xml)[0]
-        self.assertEqual(first["description"], "Preis < 5 Euro, a<b und c>d.")
-        self.assertTrue(first["content_html"].startswith("<p>Beschreibung der Folge."))
+        # Without content:encoded the description is checked for HTML; plain
+        # text with "<" and ">" in it (here "<b und c>", which looks like a
+        # <b> tag with attributes) must stay plain text.
+        xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <item>
+      <title>Folge</title>
+      <description>Preis &lt; 5 Euro, a&lt;b und c&gt;d.</description>
+      <enclosure url="https://audio.example.com/ep.mp3" type="audio/mpeg" length="1"/>
+    </item>
+  </channel>
+</rss>
+"""
+        episode = parse_podcast_feed(xml)[0]
+        self.assertEqual(episode["description"], "Preis < 5 Euro, a<b und c>d.")
+        self.assertIsNone(episode["content_html"])
+
+    def test_html_detection(self):
+        from proxycache.services.podcast_feed import _HTML_TAG
+
+        for html in ("<p>a</p>", "a<br>b", "a<br/>b", "a<br />b", '<a href="x">x</a>'):
+            self.assertIsNotNone(_HTML_TAG.search(html), html)
+        for text in ("a<b und c>d", "a < b", "<p und q>", "x<i"):
+            self.assertIsNone(_HTML_TAG.search(text), text)
 
     def test_parse_naive_pubdate_is_treated_as_utc(self):
         from proxycache.services.podcast_feed import parse_podcast_feed

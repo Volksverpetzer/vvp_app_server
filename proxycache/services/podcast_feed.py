@@ -61,13 +61,13 @@ def _content_html(raw: str | None) -> str | None:
     return _NEWLINES.sub(_newlines_to_br, html)
 
 
-# Tags that mark a <description> as HTML rather than plain text. A known tag
-# list instead of any "<...>" so plain text such as "a<b und c>d" is not
-# mistaken for markup.
-_HTML_TAG = re.compile(
-    r"</?(?:p|br|a|strong|b|em|i|u|ul|ol|li|div|span|h[1-6]|blockquote)\b[^>]*>",
-    re.IGNORECASE,
-)
+# What marks a <description> as HTML rather than plain text: a closing tag
+# (</p>, </a> ...) or a <br>, from a known tag list. An opening tag with
+# attributes doesn't count, because plain text such as "a<b und c>d" reads
+# exactly like one (<b> with the attributes "und" and "c"). Real show notes
+# always close their paragraphs and links, so they are still recognized.
+_TAGS = r"(?:p|br|a|strong|b|em|i|u|ul|ol|li|div|span|h[1-6]|blockquote)"
+_HTML_TAG = re.compile(rf"</{_TAGS}\s*>|<br\s*/?>", re.IGNORECASE)
 _LINE_BREAK = re.compile(r"<br\b[^>]*>", re.IGNORECASE)
 _BLOCK_END = re.compile(r"</(?:p|div|li|h[1-6]|blockquote)>", re.IGNORECASE)
 _BLANK_LINES = re.compile(r"\n[ \t]*\n(?:[ \t]*\n)+")
