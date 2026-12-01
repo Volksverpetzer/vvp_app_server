@@ -1181,7 +1181,7 @@ class BlueskyFeedAccountTest(TestCase):
 
 
 PODCAST_FEED_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
-<rss xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" version="2.0">
+<rss xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:content="http://purl.org/rss/1.0/modules/content/" version="2.0">
   <channel>
     <title>Volksverpetzer - der Podcast</title>
     <image>
@@ -1194,6 +1194,14 @@ PODCAST_FEED_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
       <pubDate>Fri, 26 Jun 2026 04:00:00 +0000</pubDate>
       <link>https://volksverpetzer.podigee.io/25-folge-24</link>
       <guid isPermaLink="false">abc123</guid>
+      <content:encoded>
+        <![CDATA[
+<p>Beschreibung der Folge.</p>
+<p>Quellen: <a href="https://example.com/quelle">https://example.com/quelle</a></p>
+<p>Outro
+Spenden: <a href="https://example.com/spenden">https://example.com/spenden</a>
+App: <a href="https://example.com/app">https://example.com/app</a></p>]]>
+      </content:encoded>
       <itunes:image href="https://example.com/episode.png"/>
       <enclosure url="https://audio.example.com/ep24.mp3" type="audio/mpeg" length="1"/>
       <itunes:duration>3539</itunes:duration>
@@ -1233,6 +1241,19 @@ class PodcastFeedTest(TestCase):
         self.assertEqual(first["id"], "abc123")
         self.assertEqual(first["title"], "Folge 24: Testfolge")
         self.assertEqual(first["description"], "Beschreibung der Folge.")
+        # Full show notes from content:encoded; newlines inside a paragraph
+        # become <br>, the ones between blocks are kept as they are.
+        self.assertEqual(
+            first["content_html"],
+            "<p>Beschreibung der Folge.</p>\n"
+            '<p>Quellen: <a href="https://example.com/quelle">'
+            "https://example.com/quelle</a></p>\n"
+            "<p>Outro<br>"
+            'Spenden: <a href="https://example.com/spenden">'
+            "https://example.com/spenden</a><br>"
+            'App: <a href="https://example.com/app">'
+            "https://example.com/app</a></p>",
+        )
         self.assertEqual(first["published_at"], "2026-06-26T04:00:00+00:00")
         self.assertEqual(first["link"], "https://volksverpetzer.podigee.io/25-folge-24")
         self.assertEqual(first["audio_url"], "https://audio.example.com/ep24.mp3")
@@ -1242,6 +1263,92 @@ class PodcastFeedTest(TestCase):
         second = episodes[1]
         self.assertEqual(second["duration"], 3723)
         self.assertEqual(second["image_url"], "https://example.com/channel.png")
+        # No content:encoded: the app falls back to the plain description
+        self.assertIsNone(second["content_html"])
+
+    def test_content_html_keeps_blank_lines(self):
+        from proxycache.services.podcast_feed import _content_html
+
+        # Between blocks the whitespace is left exactly as it is
+        self.assertEqual(_content_html("<p>a</p>\n\n<p>b</p>"), "<p>a</p>\n\n<p>b</p>")
+        # Inside a paragraph each newline is one <br>, so a blank line stays
+        self.assertEqual(_content_html("<p>a\n\nb\r\nc</p>"), "<p>a<br><br>b<br>c</p>")
+        # A newline after an inline tag is inside the paragraph too
+        self.assertEqual(
+            _content_html('<p><a href="x">x</a>\nApp</p>'),
+            '<p><a href="x">x</a><br>App</p>',
+        )
+        self.assertIsNone(_content_html("  \n "))
+        self.assertIsNone(_content_html(None))
+
+    def test_parse_html_description_without_content_encoded(self):
+        from proxycache.services.podcast_feed import parse_podcast_feed
+
+        # Spotify for Creators (anchor.fm, the Mimikama feed) has no
+        # content:encoded and puts the show notes as HTML into <description>.
+        xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" version="2.0">
+  <channel>
+    <item>
+      <title>#54 Tommentar der Woche</title>
+      <description><![CDATA[<p>Erwin &amp; der ORF.</p><p>Newsletter<br><a href="https://example.com/nl">https://example.com/nl</a></p><p></p>
+]]></description>
+      <guid>anchor-1</guid>
+      <enclosure url="https://audio.example.com/ep54.mp3" type="audio/mpeg" length="1"/>
+    </item>
+  </channel>
+</rss>
+"""
+        episode = parse_podcast_feed(xml)[0]
+        # The HTML becomes the show notes for the episode screen ...
+        self.assertEqual(
+            episode["content_html"],
+            '<p>Erwin &amp; der ORF.</p><p>Newsletter<br><a href="https://example.com/nl">'
+            "https://example.com/nl</a></p><p></p>",
+        )
+        # ... and the card gets the same text without tags or entities.
+        self.assertEqual(
+            episode["description"],
+            "Erwin & der ORF.\n\nNewsletter\nhttps://example.com/nl",
+        )
+
+    def test_html_to_text_line_breaks(self):
+        from proxycache.services.podcast_feed import _html_to_text
+
+        # Every form of <br>, attributes included, becomes a line break
+        self.assertEqual(
+            _html_to_text('<p>a<br>b<br/>c<br />d<BR class="x">e</p>'),
+            "a\nb\nc\nd\ne",
+        )
+
+    def test_plain_description_with_angle_bracket_is_left_alone(self):
+        from proxycache.services.podcast_feed import parse_podcast_feed
+
+        # Without content:encoded the description is checked for HTML; plain
+        # text with "<" and ">" in it (here "<b und c>", which looks like a
+        # <b> tag with attributes) must stay plain text.
+        xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <item>
+      <title>Folge</title>
+      <description>Preis &lt; 5 Euro, a&lt;b und c&gt;d.</description>
+      <enclosure url="https://audio.example.com/ep.mp3" type="audio/mpeg" length="1"/>
+    </item>
+  </channel>
+</rss>
+"""
+        episode = parse_podcast_feed(xml)[0]
+        self.assertEqual(episode["description"], "Preis < 5 Euro, a<b und c>d.")
+        self.assertIsNone(episode["content_html"])
+
+    def test_html_detection(self):
+        from proxycache.services.podcast_feed import _HTML_TAG
+
+        for html in ("<p>a</p>", "a<br>b", "a<br/>b", "a<br />b", '<a href="x">x</a>'):
+            self.assertIsNotNone(_HTML_TAG.search(html), html)
+        for text in ("a<b und c>d", "a < b", "<p und q>", "x<i"):
+            self.assertIsNone(_HTML_TAG.search(text), text)
 
     def test_parse_naive_pubdate_is_treated_as_utc(self):
         from proxycache.services.podcast_feed import parse_podcast_feed
