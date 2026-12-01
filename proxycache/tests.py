@@ -1266,6 +1266,21 @@ class PodcastFeedTest(TestCase):
         # No content:encoded: the app falls back to the plain description
         self.assertIsNone(second["content_html"])
 
+    def test_content_html_keeps_blank_lines(self):
+        from proxycache.services.podcast_feed import _content_html
+
+        # Between blocks the whitespace is left exactly as it is
+        self.assertEqual(_content_html("<p>a</p>\n\n<p>b</p>"), "<p>a</p>\n\n<p>b</p>")
+        # Inside a paragraph each newline is one <br>, so a blank line stays
+        self.assertEqual(_content_html("<p>a\n\nb\r\nc</p>"), "<p>a<br><br>b<br>c</p>")
+        # A newline after an inline tag is inside the paragraph too
+        self.assertEqual(
+            _content_html('<p><a href="x">x</a>\nApp</p>'),
+            '<p><a href="x">x</a><br>App</p>',
+        )
+        self.assertIsNone(_content_html("  \n "))
+        self.assertIsNone(_content_html(None))
+
     def test_parse_naive_pubdate_is_treated_as_utc(self):
         from proxycache.services.podcast_feed import parse_podcast_feed
 
