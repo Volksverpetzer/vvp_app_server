@@ -1,5 +1,6 @@
 import os
 import re
+from html import unescape
 from datetime import timezone as datetime_timezone
 from email.utils import parsedate_to_datetime
 
@@ -8,6 +9,7 @@ import requests
 from defusedxml.common import DefusedXmlException
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.utils import timezone
+from django.utils.html import strip_tags
 
 from vvp_app_server.cache_utils import cache_response
 
@@ -59,6 +61,43 @@ def _content_html(raw: str | None) -> str | None:
     return _NEWLINES.sub(_newlines_to_br, html)
 
 
+# What marks a <description> as HTML rather than plain text: a closing tag
+# (</p>, </a> ...) or a <br>, from a known tag list. An opening tag with
+# attributes doesn't count, because plain text such as "a<b und c>d" reads
+# exactly like one (<b> with the attributes "und" and "c"). Real show notes
+# always close their paragraphs and links, so they are still recognized.
+_TAGS = r"(?:p|br|a|strong|b|em|i|u|ul|ol|li|div|span|h[1-6]|blockquote)"
+_HTML_TAG = re.compile(rf"</{_TAGS}\s*>|<br\s*/?>", re.IGNORECASE)
+_LINE_BREAK = re.compile(r"<br\b[^>]*>", re.IGNORECASE)
+_BLOCK_END = re.compile(r"</(?:p|div|li|h[1-6]|blockquote)>", re.IGNORECASE)
+_BLANK_LINES = re.compile(r"\n[ \t]*\n(?:[ \t]*\n)+")
+
+
+def _html_to_text(html: str) -> str:
+    """Plain text for the feed card: <br> becomes a line break, a closing
+    block tag a blank line, the other tags are dropped and entities decoded.
+    """
+    text = _LINE_BREAK.sub("\n", html)
+    text = _BLOCK_END.sub("\n\n", text)
+    text = unescape(strip_tags(text))
+    return _BLANK_LINES.sub("\n\n", text).strip()
+
+
+def _description_and_content(item) -> tuple[str, str | None]:
+    """The plain-text intro and the HTML show notes of a feed item.
+
+    Podigee has a plain-text <description> and the show notes in
+    content:encoded. Spotify for Creators (anchor.fm, the Mimikama feed) has
+    no content:encoded and puts the show notes as HTML into <description>;
+    then that HTML is the show notes and its text the intro.
+    """
+    description = (item.findtext("description") or "").strip()
+    content_html = _content_html(item.findtext(f"{CONTENT_NS}encoded"))
+    if content_html is None and _HTML_TAG.search(description):
+        return _html_to_text(description), _content_html(description)
+    return description, content_html
+
+
 def _parse_duration(raw: str | None) -> int | None:
     """Parse an itunes:duration value (plain seconds or [HH:]MM:SS) to seconds."""
     if not raw:
@@ -78,7 +117,8 @@ def _parse_duration(raw: str | None) -> int | None:
 
 
 def parse_podcast_feed(content: bytes) -> list[dict]:
-    """Parse a Podigee RSS feed into a flat list of episode dicts."""
+    """Parse a podcast RSS feed (Podigee or Spotify for Creators) into a flat
+    list of episode dicts."""
     root = ElementTree.fromstring(content)
     channel = root.find("channel")
     if channel is None:
@@ -103,14 +143,15 @@ def parse_podcast_feed(content: bytes) -> list[dict]:
                 published_at = parsed.isoformat()
             except (TypeError, ValueError):
                 published_at = None
+        description, content_html = _description_and_content(item)
         image = item.find(f"{ITUNES_NS}image")
         image_url = image.get("href") if image is not None else None
         episodes.append(
             {
                 "id": (item.findtext("guid") or "").strip() or audio_url,
                 "title": (item.findtext("title") or "").strip(),
-                "description": (item.findtext("description") or "").strip(),
-                "content_html": _content_html(item.findtext(f"{CONTENT_NS}encoded")),
+                "description": description,
+                "content_html": content_html,
                 "published_at": published_at,
                 "link": (item.findtext("link") or "").strip() or None,
                 "audio_url": audio_url,
