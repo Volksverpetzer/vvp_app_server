@@ -116,8 +116,9 @@ jobs:
     concurrency:
       group: scaleway-deploy-${{ github.ref_name }}
       cancel-in-progress: false
-    # Each deploy step may wait up to 2 × 10 min for the container (see
-    # scripts/scaleway-deploy.sh); cap the job instead of GitHub's 6 h default.
+    # scripts/scaleway-deploy.sh caps each container deploy at 15 min (one
+    # deadline for waiting, PATCH and rollout; each request ≤ 30 s). main
+    # deploys two containers, so 2 × 15 min plus image push fits in 45 min.
     timeout-minutes: 45
     steps:
       # Only the deploy script is needed; the image comes from the build job.
