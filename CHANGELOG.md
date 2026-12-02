@@ -1,3 +1,25 @@
+# [1.9.0](https://github.com/Volksverpetzer/vvp_app_server/compare/v1.8.1...v1.9.0) (2026-12-02)
+
+
+### Changes
+
+* **Concurrent requests** — Gunicorn runs one `gthread` worker with 8 threads instead of its default single sync worker, which served one request at a time per container while Scaleway queued the rest. Gunicorn's `--timeout` drops from 600 s to 120 s (a stuck-worker check; Scaleway's container timeout still caps each request). Workers, threads and timeout can be overridden per container via `WEB_CONCURRENCY`, `GUNICORN_THREADS` and `GUNICORN_TIMEOUT`. Set the container's max concurrency in Scaleway to about 8 to match ([#119](https://github.com/Volksverpetzer/vvp_app_server/pull/119))
+* **Lower memory use** — geopandas, pandas, matplotlib and shapely are only imported when `/proxy/map` renders, instead of in every process (Gunicorn and the qcluster worker) at startup: about 75 MB less per process in a local measurement. `/proxy/stats/` no longer needs pandas to parse WordPress dates. Map rendering draws on a matplotlib `Figure` under a per-process lock, since matplotlib isn't thread-safe; concurrent requests that waited reuse the fresh image ([#122](https://github.com/Volksverpetzer/vvp_app_server/pull/122))
+
+
+### Bug Fixes
+
+* **Cache expiry after restarts** — a value read back from the persistent DB cache stayed in memory for a full day, so after a deploy a 30-minute response (e.g. the Mimikama podcast feed after 1.8.1) could be served for a day. The DB copy now stores its expiry and memory keeps it only for the time left; entries written before this release are read from the DB until they expire there ([#121](https://github.com/Volksverpetzer/vvp_app_server/pull/121))
+  * ⚠️ **Rollback:** the DB cache format changed, and 1.8.1 can't read it: it would serve the stored wrapper as the response. When rolling back to 1.8.1, clear the persistent cache (`cache_table`) together with the rollback.
+* **Reported version** — `/` reported `1.8.0` on 1.8.1: `prepare.sh` used `sed -i -e … \s`, which macOS' BSD sed runs as a silent no-op (and leaves an `__init__.py-e` backup). It now uses perl and fails if the version wasn't written
+
+
+### Chores
+
+* **Deploy** — the deploy job waits until the Scaleway container is idle before updating it (a second merge shortly after the first used to fail with `409 transient state`), then waits until it is `ready` and fails on `error` with Scaleway's message. One 15-minute deadline per container, 30 s per request; `locked` containers are not touched ([#123](https://github.com/Volksverpetzer/vvp_app_server/pull/123))
+* **Dependencies** — pandas 3.1.2, plus transitive patch/minor updates: cyclonedx-python-lib 11.14.0, opentelemetry-api 1.45.3, python-discovery 1.9.9 ([#120](https://github.com/Volksverpetzer/vvp_app_server/pull/120))
+
+
 # [1.8.1](https://github.com/Volksverpetzer/vvp_app_server/compare/v1.8.0...v1.8.1) (2026-12-01)
 
 

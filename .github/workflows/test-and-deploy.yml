@@ -116,7 +116,18 @@ jobs:
     concurrency:
       group: scaleway-deploy-${{ github.ref_name }}
       cancel-in-progress: false
+    # scripts/scaleway-deploy.sh caps each container deploy at 15 min (one
+    # deadline for waiting, PATCH and rollout; each request ≤ 30 s). main
+    # deploys two containers, so 2 × 15 min plus image push fits in 45 min.
+    timeout-minutes: 45
     steps:
+      # Only the deploy script is needed; the image comes from the build job.
+      - name: 📥 Checkout deploy script
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts/scaleway-deploy.sh
+          sparse-checkout-cone-mode: false
+
       - name: 🔑 Login to Scaleway Container Registry
         uses: docker/login-action@v4
         with:
@@ -153,16 +164,19 @@ jobs:
           docker push ${{ secrets.CONTAINER_REGISTRY_ENDPOINT }}/my-docker-image:${{ needs.docker-build.outputs.image_tag }}
           docker push ${{ secrets.CONTAINER_REGISTRY_ENDPOINT }}/my-docker-image:${{ github.sha }}
 
+      # scaleway-deploy.sh waits until the container is idle (a PATCH during
+      # the previous run's rollout gets "409 transient state"), PATCHes it,
+      # then waits until it is ready again and fails the job on "error".
+      # The sha-tagged image (not :latest) keeps a concurrent push to
+      # prerelease from being deployed to production.
       - name: 🚀 Deploy to Production
         if: github.ref == 'refs/heads/main'
-        run: |
-          # PATCH the container to the sha-tagged image (not :latest) so a
-          # concurrent push to prerelease can't get deployed to production.
-          curl --fail-with-body -X PATCH \
-            -H "X-Auth-Token: ${{ secrets.SCALEWAY_API_KEY }}" \
-            -H "Content-Type: application/json" \
-            -d '{"registry_image": "${{ secrets.CONTAINER_REGISTRY_ENDPOINT }}/my-docker-image:${{ github.sha }}"}' \
-            "https://api.scaleway.com/containers/v1beta1/regions/${{ secrets.SCALEWAY_REGION }}/containers/${{ secrets.SCALEWAY_SERVICE_ID }}"
+        env:
+          SCW_SECRET_KEY: ${{ secrets.SCALEWAY_API_KEY }}
+          SCW_REGION: ${{ secrets.SCALEWAY_REGION }}
+          CONTAINER_ID: ${{ secrets.SCALEWAY_SERVICE_ID }}
+          IMAGE: ${{ secrets.CONTAINER_REGISTRY_ENDPOINT }}/my-docker-image:${{ github.sha }}
+        run: scripts/scaleway-deploy.sh Production "$CONTAINER_ID" "$IMAGE"
 
       # Mimikama runs the same image as production (its own container + DB,
       # since NotificationDevice has no per-app column), deployed in lockstep
@@ -171,18 +185,18 @@ jobs:
       # not touched.
       - name: 🚀 Deploy to Mimikama
         if: github.ref == 'refs/heads/main'
-        run: |
-          curl --fail-with-body -X PATCH \
-            -H "X-Auth-Token: ${{ secrets.SCALEWAY_API_KEY }}" \
-            -H "Content-Type: application/json" \
-            -d '{"registry_image": "${{ secrets.CONTAINER_REGISTRY_ENDPOINT }}/my-docker-image:${{ github.sha }}"}' \
-            "https://api.scaleway.com/containers/v1beta1/regions/${{ secrets.SCALEWAY_REGION }}/containers/${{ secrets.SCALEWAY_MIMIKAMA_SERVICE_ID }}"
+        env:
+          SCW_SECRET_KEY: ${{ secrets.SCALEWAY_API_KEY }}
+          SCW_REGION: ${{ secrets.SCALEWAY_REGION }}
+          CONTAINER_ID: ${{ secrets.SCALEWAY_MIMIKAMA_SERVICE_ID }}
+          IMAGE: ${{ secrets.CONTAINER_REGISTRY_ENDPOINT }}/my-docker-image:${{ github.sha }}
+        run: scripts/scaleway-deploy.sh Mimikama "$CONTAINER_ID" "$IMAGE"
 
       - name: 🚀 Deploy to Staging
         if: github.ref == 'refs/heads/prerelease'
-        run: |
-          curl --fail-with-body -X PATCH \
-            -H "X-Auth-Token: ${{ secrets.SCALEWAY_API_KEY }}" \
-            -H "Content-Type: application/json" \
-            -d '{"registry_image": "${{ secrets.CONTAINER_REGISTRY_ENDPOINT }}/my-docker-image:${{ github.sha }}"}' \
-            "https://api.scaleway.com/containers/v1beta1/regions/${{ secrets.SCALEWAY_REGION }}/containers/${{ secrets.SCALEWAY_STAGING_SERVICE_ID }}"
+        env:
+          SCW_SECRET_KEY: ${{ secrets.SCALEWAY_API_KEY }}
+          SCW_REGION: ${{ secrets.SCALEWAY_REGION }}
+          CONTAINER_ID: ${{ secrets.SCALEWAY_STAGING_SERVICE_ID }}
+          IMAGE: ${{ secrets.CONTAINER_REGISTRY_ENDPOINT }}/my-docker-image:${{ github.sha }}
+        run: scripts/scaleway-deploy.sh Staging "$CONTAINER_ID" "$IMAGE"

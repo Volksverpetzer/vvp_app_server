@@ -907,6 +907,61 @@ class AnalyticsMapTest(TestCase):
         self.assertEqual(response.content, fake_img)
         self.assertEqual(response["Content-Type"], "image/png")
 
+    @patch("proxycache.services.analytics.cache_set")
+    @patch("proxycache.services.analytics.cache_get")
+    @patch("proxycache.services.analytics.requests.post")
+    @patch("proxycache.services.analytics.requests.get")
+    @override_settings(RATELIMIT_ENABLE=False)
+    def test_map_render_waits_for_lock_and_reuses_fresh_image(
+        self, mock_get, mock_post, mock_cache_get, mock_cache_set
+    ):
+        import json
+        import threading
+
+        from proxycache.services import analytics
+
+        square = [[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]]
+        mock_get.return_value = MagicMock(
+            content=json.dumps(
+                {
+                    "type": "FeatureCollection",
+                    "features": [
+                        {
+                            "type": "Feature",
+                            "properties": {"id": "DE-BE"},
+                            "geometry": {"type": "Polygon", "coordinates": square},
+                        }
+                    ],
+                }
+            ).encode()
+        )
+        mock_post.return_value = MagicMock(
+            status_code=200,
+            json=lambda: {"results": [{"dimensions": ["DE-BE"], "metrics": [10]}]},
+        )
+        fresh = b"\x89PNG rendered by another thread"
+        # Miss before the lock; inside the lock another thread has cached it.
+        mock_cache_get.side_effect = [None, {"data": fresh}]
+
+        responses = []
+        with patch("matplotlib.figure.Figure") as figure:
+            with analytics._MAP_RENDER_LOCK:  # another thread is rendering
+                worker = threading.Thread(
+                    target=lambda: responses.append(self.client.get(reverse("map")))
+                )
+                worker.start()
+                worker.join(timeout=2)
+                # Upstream fetches ran, but the render waits for the lock.
+                self.assertTrue(worker.is_alive())
+                self.assertTrue(mock_post.called)
+            worker.join(timeout=10)
+
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(responses[0].status_code, 200)
+        self.assertEqual(responses[0].content, fresh)
+        figure.assert_not_called()
+        mock_cache_set.assert_not_called()
+
     @patch("proxycache.services.analytics.cache_get")
     def test_map_rate_limit_blocks_after_five_requests(self, mock_cache_get):
         fake_img = b"\x89PNG\r\n\x1a\n"
@@ -1003,12 +1058,94 @@ class CacheUtilsTest(TestCase):
         from django.core.cache import caches
         from vvp_app_server.cache_utils import cache_get
 
+        from vvp_app_server.cache_utils import cache_set
+
         key = "test_warm_up_key"
+        cache_set(key, {"x": 1}, 60)
         caches["default"].delete(key)
-        caches["persistent"].set(key, {"x": 1}, 60)
         result = cache_get(key)
         self.assertEqual(result, {"x": 1})
         self.assertEqual(caches["default"].get(key), {"x": 1})
+
+    def _memory_timeout_after_restart(self, stored_at, read_at, timeout):
+        """Store at `stored_at`, drop the in-memory copy (a container restart)
+        and read at `read_at`; returns (value, timeout given to memory)."""
+        from django.core.cache import caches
+        from vvp_app_server import cache_utils
+
+        key = "test_ttl_key"
+        caches["default"].delete(key)
+        caches["persistent"].delete(key)
+        with patch.object(cache_utils, "_now", return_value=stored_at):
+            cache_utils.cache_set(key, {"x": 1}, timeout)
+        caches["default"].delete(key)
+        with (
+            patch.object(cache_utils, "_now", return_value=read_at),
+            patch.object(
+                cache_utils.default_cache, "set", wraps=cache_utils.default_cache.set
+            ) as memory_set,
+        ):
+            value = cache_utils.cache_get(key)
+        timeout_used = memory_set.call_args.args[2] if memory_set.called else "unset"
+        return value, timeout_used
+
+    def test_cache_get_keeps_remaining_ttl_after_restart(self):
+        # Stored for 30 minutes, read again 20 minutes later from the DB: the
+        # in-memory copy may only live the 10 minutes that are left, not the
+        # in-memory cache's default of one day.
+        value, memory_timeout = self._memory_timeout_after_restart(
+            1000.0, 1000.0 + 20 * 60, 30 * 60
+        )
+        self.assertEqual(value, {"x": 1})
+        self.assertAlmostEqual(memory_timeout, 10 * 60)
+
+    def test_cache_get_treats_expired_entry_as_missing(self):
+        value, memory_timeout = self._memory_timeout_after_restart(
+            1000.0, 1000.0 + 31 * 60, 30 * 60
+        )
+        self.assertIsNone(value)
+        self.assertEqual(memory_timeout, "unset")
+
+    def test_cache_get_entry_without_timeout_never_expires(self):
+        value, memory_timeout = self._memory_timeout_after_restart(
+            1000.0, 99999.0, None
+        )
+        self.assertEqual(value, {"x": 1})
+        self.assertIsNone(memory_timeout)
+
+    def test_cache_get_entry_from_before_the_expiry_was_stored(self):
+        from django.core.cache import caches
+        from vvp_app_server import cache_utils
+
+        # Entries written before this change hold the bare value, so their
+        # remaining TTL is unknown: they are served from the DB (where they
+        # expire on time) and never copied into memory.
+        key = "test_legacy_key"
+        caches["default"].delete(key)
+        caches["persistent"].set(key, {"x": 1}, 60 * 60)
+        with patch.object(
+            cache_utils.default_cache, "set", wraps=cache_utils.default_cache.set
+        ) as memory_set:
+            self.assertEqual(cache_utils.cache_get(key), {"x": 1})
+        memory_set.assert_not_called()
+        self.assertIsNone(caches["default"].get(key))
+
+    def test_cache_get_does_not_unwrap_dict_that_only_contains_marker(self):
+        from django.core.cache import caches
+        from vvp_app_server import cache_utils
+
+        # A legacy value that happens to contain the marker key, with or
+        # without a "value" key, is returned as-is instead of unwrapped.
+        for legacy in (
+            {cache_utils._EXPIRES_AT: 123.0},
+            {cache_utils._EXPIRES_AT: 123.0, "value": 1, "other": 2},
+            {cache_utils._EXPIRES_AT: "soon", "value": 1},
+        ):
+            with self.subTest(legacy=legacy):
+                key = "test_marker_key"
+                caches["default"].delete(key)
+                caches["persistent"].set(key, legacy, 60)
+                self.assertEqual(cache_utils.cache_get(key), legacy)
 
     def test_cache_response_replays_list_body(self):
         import json
@@ -1436,3 +1573,47 @@ class PodcastFeedTest(TestCase):
         response = self.c.get("/proxy/podcastFeed")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(response.json()["episodes"]), 2)
+
+
+class AnalyticsLazyImportTest(TestCase):
+    @patch("proxycache.services.analytics.time.time", return_value=1_704_067_200.0)
+    @patch("proxycache.services.analytics.requests.get")
+    def test_get_delta_parses_wordpress_date_gmt_as_utc(self, mock_get, _now):
+        from proxycache.services.analytics import get_delta
+
+        # 1_704_067_200 is 2024-01-01T00:00:00Z; published 5000 s earlier.
+        for date_gmt in (
+            "2023-12-31T22:36:40",  # WordPress: naive, in UTC
+            "2023-12-31T22:36:40Z",
+            "2023-12-31T23:36:40+01:00",
+        ):
+            with self.subTest(date_gmt=date_gmt):
+                mock_get.return_value = MagicMock(
+                    status_code=200,
+                    text="[...]",
+                    json=lambda d=date_gmt: [{"date_gmt": d}],
+                )
+                self.assertEqual(get_delta("/some-post/"), 100)
+
+    def test_url_loading_does_not_import_heavy_libraries(self):
+        # Every process (Gunicorn and the qcluster worker) loads the URLconf;
+        # geopandas/pandas/matplotlib must only load when /map renders.
+        import subprocess  # nosec B404
+        import sys
+
+        code = (
+            "import os, sys, django;"
+            "os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'vvp_app_server.settings');"
+            "django.setup();"
+            "from django.urls import get_resolver; get_resolver().url_patterns;"
+            "heavy = ('geopandas', 'pandas', 'matplotlib', 'shapely');"
+            "print('heavy=' + ','.join(m for m in heavy if m in sys.modules))"
+        )
+        result = subprocess.run(  # nosec B603
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            check=True,
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        )
+        self.assertEqual(result.stdout.strip().splitlines()[-1], "heavy=")
