@@ -14,7 +14,19 @@ python manage.py createcachetable cache_table
 python manage.py qcluster &
 qcluster_pid=$!
 
-gunicorn --bind=0.0.0.0:8080 --timeout 600 vvp_app_server.wsgi \
+# Concurrency: the default (1 sync worker) serves exactly one request at a
+# time per container, so Scaleway queues everything else behind it. Requests
+# are mostly I/O-bound (proxying WordPress/APIs), so use threads. Containers
+# get < 1 vCPU, so a second process would add memory and split the per-process
+# LocMemCache without adding CPU; one worker with several threads shares it.
+# Keep Scaleway's per-container max concurrency close to workers × threads.
+# Timeout stays just below the Scaleway request timeout (125 s on production).
+# All three are overridable per container via env vars.
+gunicorn --bind=0.0.0.0:8080 vvp_app_server.wsgi \
+    --worker-class gthread \
+    --workers "${WEB_CONCURRENCY:-1}" \
+    --threads "${GUNICORN_THREADS:-8}" \
+    --timeout "${GUNICORN_TIMEOUT:-120}" \
     --access-logfile '-' --error-logfile '-' &
 gunicorn_pid=$!
 
@@ -59,7 +71,7 @@ shutdown
 gunicorn_status=0
 wait "$gunicorn_pid" || gunicorn_status=$?
 # Wait for ALL remaining children before PID 1 exits — Gunicorn may still be
-# draining connections (up to --timeout). Exiting early would let Docker
+# draining connections (up to --graceful-timeout). Exiting early would let Docker
 # force-kill it mid-shutdown.
 # Note: a bare `wait` (no operands) always returns 0 per POSIX, regardless of
 # the children's exit statuses, so it cannot trip `set -e`. Do not refactor
