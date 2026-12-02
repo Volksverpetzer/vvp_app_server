@@ -20,7 +20,11 @@ qcluster_pid=$!
 # get < 1 vCPU, so a second process would add memory and split the per-process
 # LocMemCache without adding CPU; one worker with several threads shares it.
 # Keep Scaleway's per-container max concurrency close to workers × threads.
-# Timeout stays just below the Scaleway request timeout (125 s on production).
+# --timeout is only a worker-heartbeat timeout: with gthread the main loop
+# keeps heart-beating while requests run, so it detects a stuck worker but
+# does NOT cap individual requests. The per-request deadline is enforced by
+# Scaleway's container timeout (Python threads can't be killed anyway), so
+# outbound calls must carry their own timeouts.
 # All three are overridable per container via env vars.
 gunicorn --bind=0.0.0.0:8080 vvp_app_server.wsgi \
     --worker-class gthread \
