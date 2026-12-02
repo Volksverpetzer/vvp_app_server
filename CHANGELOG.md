@@ -1,3 +1,11 @@
+# [1.9.1](https://github.com/Volksverpetzer/vvp_app_server/compare/v1.9.0...v1.9.1) (unreleased)
+
+
+### Bug Fixes
+
+* **Cache read-through under threads** — when a request found a value only in the DB cache, it copied it into memory with `set`, which could overwrite a newer value another thread had just stored via `cache_set` (possible since Gunicorn serves requests on threads in 1.9.0). It now uses `LocMemCache.add`, which is atomic and keeps the newer value. Analytics entries refreshed themselves after 5 minutes anyway, so the effect was short-lived stale data
+
+
 # [1.9.0](https://github.com/Volksverpetzer/vvp_app_server/compare/v1.8.1...v1.9.0) (2026-12-02)
 
 
