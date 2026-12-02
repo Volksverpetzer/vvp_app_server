@@ -11,6 +11,7 @@
 
 * **Cache expiry after restarts** — a value read back from the persistent DB cache stayed in memory for a full day, so after a deploy a 30-minute response (e.g. the Mimikama podcast feed after 1.8.1) could be served for a day. The DB copy now stores its expiry and memory keeps it only for the time left; entries written before this release are read from the DB until they expire there ([#121](https://github.com/Volksverpetzer/vvp_app_server/pull/121))
   * ⚠️ **Rollback:** the DB cache format changed, and 1.8.1 can't read it: it would serve the stored wrapper as the response. When rolling back to 1.8.1, clear the persistent cache (`cache_table`) together with the rollback.
+* **Reported version** — `/` reported `1.8.0` on 1.8.1: `prepare.sh` used `sed -i -e … \s`, which macOS' BSD sed runs as a silent no-op (and leaves an `__init__.py-e` backup). It now uses perl and fails if the version wasn't written
 
 
 ### Chores
