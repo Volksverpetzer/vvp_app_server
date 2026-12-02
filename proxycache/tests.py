@@ -1003,12 +1003,94 @@ class CacheUtilsTest(TestCase):
         from django.core.cache import caches
         from vvp_app_server.cache_utils import cache_get
 
+        from vvp_app_server.cache_utils import cache_set
+
         key = "test_warm_up_key"
+        cache_set(key, {"x": 1}, 60)
         caches["default"].delete(key)
-        caches["persistent"].set(key, {"x": 1}, 60)
         result = cache_get(key)
         self.assertEqual(result, {"x": 1})
         self.assertEqual(caches["default"].get(key), {"x": 1})
+
+    def _memory_timeout_after_restart(self, stored_at, read_at, timeout):
+        """Store at `stored_at`, drop the in-memory copy (a container restart)
+        and read at `read_at`; returns (value, timeout given to memory)."""
+        from django.core.cache import caches
+        from vvp_app_server import cache_utils
+
+        key = "test_ttl_key"
+        caches["default"].delete(key)
+        caches["persistent"].delete(key)
+        with patch.object(cache_utils, "_now", return_value=stored_at):
+            cache_utils.cache_set(key, {"x": 1}, timeout)
+        caches["default"].delete(key)
+        with (
+            patch.object(cache_utils, "_now", return_value=read_at),
+            patch.object(
+                cache_utils.default_cache, "set", wraps=cache_utils.default_cache.set
+            ) as memory_set,
+        ):
+            value = cache_utils.cache_get(key)
+        timeout_used = memory_set.call_args.args[2] if memory_set.called else "unset"
+        return value, timeout_used
+
+    def test_cache_get_keeps_remaining_ttl_after_restart(self):
+        # Stored for 30 minutes, read again 20 minutes later from the DB: the
+        # in-memory copy may only live the 10 minutes that are left, not the
+        # in-memory cache's default of one day.
+        value, memory_timeout = self._memory_timeout_after_restart(
+            1000.0, 1000.0 + 20 * 60, 30 * 60
+        )
+        self.assertEqual(value, {"x": 1})
+        self.assertAlmostEqual(memory_timeout, 10 * 60)
+
+    def test_cache_get_treats_expired_entry_as_missing(self):
+        value, memory_timeout = self._memory_timeout_after_restart(
+            1000.0, 1000.0 + 31 * 60, 30 * 60
+        )
+        self.assertIsNone(value)
+        self.assertEqual(memory_timeout, "unset")
+
+    def test_cache_get_entry_without_timeout_never_expires(self):
+        value, memory_timeout = self._memory_timeout_after_restart(
+            1000.0, 99999.0, None
+        )
+        self.assertEqual(value, {"x": 1})
+        self.assertIsNone(memory_timeout)
+
+    def test_cache_get_entry_from_before_the_expiry_was_stored(self):
+        from django.core.cache import caches
+        from vvp_app_server import cache_utils
+
+        # Entries written before this change hold the bare value, so their
+        # remaining TTL is unknown: they are served from the DB (where they
+        # expire on time) and never copied into memory.
+        key = "test_legacy_key"
+        caches["default"].delete(key)
+        caches["persistent"].set(key, {"x": 1}, 60 * 60)
+        with patch.object(
+            cache_utils.default_cache, "set", wraps=cache_utils.default_cache.set
+        ) as memory_set:
+            self.assertEqual(cache_utils.cache_get(key), {"x": 1})
+        memory_set.assert_not_called()
+        self.assertIsNone(caches["default"].get(key))
+
+    def test_cache_get_does_not_unwrap_dict_that_only_contains_marker(self):
+        from django.core.cache import caches
+        from vvp_app_server import cache_utils
+
+        # A legacy value that happens to contain the marker key, with or
+        # without a "value" key, is returned as-is instead of unwrapped.
+        for legacy in (
+            {cache_utils._EXPIRES_AT: 123.0},
+            {cache_utils._EXPIRES_AT: 123.0, "value": 1, "other": 2},
+            {cache_utils._EXPIRES_AT: "soon", "value": 1},
+        ):
+            with self.subTest(legacy=legacy):
+                key = "test_marker_key"
+                caches["default"].delete(key)
+                caches["persistent"].set(key, legacy, 60)
+                self.assertEqual(cache_utils.cache_get(key), legacy)
 
     def test_cache_response_replays_list_body(self):
         import json
