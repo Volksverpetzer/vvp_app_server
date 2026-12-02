@@ -1003,9 +1003,11 @@ class CacheUtilsTest(TestCase):
         from django.core.cache import caches
         from vvp_app_server.cache_utils import cache_get
 
+        from vvp_app_server.cache_utils import cache_set
+
         key = "test_warm_up_key"
+        cache_set(key, {"x": 1}, 60)
         caches["default"].delete(key)
-        caches["persistent"].set(key, {"x": 1}, 60)
         result = cache_get(key)
         self.assertEqual(result, {"x": 1})
         self.assertEqual(caches["default"].get(key), {"x": 1})
@@ -1061,8 +1063,8 @@ class CacheUtilsTest(TestCase):
         from vvp_app_server import cache_utils
 
         # Entries written before this change hold the bare value, so their
-        # remaining TTL is unknown: memory only keeps them briefly and reads
-        # the DB again, where they expire on time.
+        # remaining TTL is unknown: they are served from the DB (where they
+        # expire on time) and never copied into memory.
         key = "test_legacy_key"
         caches["default"].delete(key)
         caches["persistent"].set(key, {"x": 1}, 60 * 60)
@@ -1070,7 +1072,25 @@ class CacheUtilsTest(TestCase):
             cache_utils.default_cache, "set", wraps=cache_utils.default_cache.set
         ) as memory_set:
             self.assertEqual(cache_utils.cache_get(key), {"x": 1})
-        self.assertEqual(memory_set.call_args.args[2], cache_utils.LEGACY_MEMORY_TTL)
+        memory_set.assert_not_called()
+        self.assertIsNone(caches["default"].get(key))
+
+    def test_cache_get_does_not_unwrap_dict_that_only_contains_marker(self):
+        from django.core.cache import caches
+        from vvp_app_server import cache_utils
+
+        # A legacy value that happens to contain the marker key, with or
+        # without a "value" key, is returned as-is instead of unwrapped.
+        for legacy in (
+            {cache_utils._EXPIRES_AT: 123.0},
+            {cache_utils._EXPIRES_AT: 123.0, "value": 1, "other": 2},
+            {cache_utils._EXPIRES_AT: "soon", "value": 1},
+        ):
+            with self.subTest(legacy=legacy):
+                key = "test_marker_key"
+                caches["default"].delete(key)
+                caches["persistent"].set(key, legacy, 60)
+                self.assertEqual(cache_utils.cache_get(key), legacy)
 
     def test_cache_response_replays_list_body(self):
         import json

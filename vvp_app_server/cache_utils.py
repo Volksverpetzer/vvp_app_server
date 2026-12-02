@@ -15,15 +15,21 @@ persistent_cache = caches["persistent"]
 # didn't write it) is kept in memory only for the time it has left. Without
 # it, memory would keep the value for its own default timeout (one day).
 _EXPIRES_AT = "__cache_utils_expires_at__"
-
-# Memory TTL for DB entries written before the expiry was stored: their
-# remaining TTL is unknown, so memory keeps them briefly and reads the DB
-# again, where they expire on time.
-LEGACY_MEMORY_TTL = 60
+_ENVELOPE_KEYS = frozenset({_EXPIRES_AT, "value"})
 
 
 def _now() -> float:
     return time.time()
+
+
+def _is_envelope(stored: Any) -> bool:
+    # Match the exact shape cache_set writes, so a cached dict that merely
+    # contains the marker key is never unwrapped by mistake.
+    return (
+        isinstance(stored, dict)
+        and stored.keys() == _ENVELOPE_KEYS
+        and (stored[_EXPIRES_AT] is None or isinstance(stored[_EXPIRES_AT], float))
+    )
 
 
 def cache_get(key: str, default: Any = None) -> Any:
@@ -33,18 +39,19 @@ def cache_get(key: str, default: Any = None) -> Any:
     stored = persistent_cache.get(key)
     if stored is None:
         return default
-    if isinstance(stored, dict) and _EXPIRES_AT in stored:
-        val = stored["value"]
-        expires_at = stored[_EXPIRES_AT]
-        if expires_at is None:
-            memory_timeout = None  # stored without a timeout: never expires
-        else:
-            memory_timeout = expires_at - _now()
-            if memory_timeout <= 0:
-                return default
+    if not _is_envelope(stored):
+        # Written before the expiry was stored: the remaining TTL is unknown,
+        # so don't copy it into memory (that could outlive the DB entry).
+        # It is read from the DB until it expires there.
+        return stored
+    val = stored["value"]
+    expires_at = stored[_EXPIRES_AT]
+    if expires_at is None:
+        memory_timeout = None  # stored without a timeout: never expires
     else:
-        val = stored
-        memory_timeout = LEGACY_MEMORY_TTL
+        memory_timeout = expires_at - _now()
+        if memory_timeout <= 0:
+            return default
     default_cache.set(key, val, memory_timeout)
     return val
 
