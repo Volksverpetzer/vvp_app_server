@@ -907,6 +907,61 @@ class AnalyticsMapTest(TestCase):
         self.assertEqual(response.content, fake_img)
         self.assertEqual(response["Content-Type"], "image/png")
 
+    @patch("proxycache.services.analytics.cache_set")
+    @patch("proxycache.services.analytics.cache_get")
+    @patch("proxycache.services.analytics.requests.post")
+    @patch("proxycache.services.analytics.requests.get")
+    @override_settings(RATELIMIT_ENABLE=False)
+    def test_map_render_waits_for_lock_and_reuses_fresh_image(
+        self, mock_get, mock_post, mock_cache_get, mock_cache_set
+    ):
+        import json
+        import threading
+
+        from proxycache.services import analytics
+
+        square = [[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]]
+        mock_get.return_value = MagicMock(
+            content=json.dumps(
+                {
+                    "type": "FeatureCollection",
+                    "features": [
+                        {
+                            "type": "Feature",
+                            "properties": {"id": "DE-BE"},
+                            "geometry": {"type": "Polygon", "coordinates": square},
+                        }
+                    ],
+                }
+            ).encode()
+        )
+        mock_post.return_value = MagicMock(
+            status_code=200,
+            json=lambda: {"results": [{"dimensions": ["DE-BE"], "metrics": [10]}]},
+        )
+        fresh = b"\x89PNG rendered by another thread"
+        # Miss before the lock; inside the lock another thread has cached it.
+        mock_cache_get.side_effect = [None, {"data": fresh}]
+
+        responses = []
+        with patch("matplotlib.figure.Figure") as figure:
+            with analytics._MAP_RENDER_LOCK:  # another thread is rendering
+                worker = threading.Thread(
+                    target=lambda: responses.append(self.client.get(reverse("map")))
+                )
+                worker.start()
+                worker.join(timeout=2)
+                # Upstream fetches ran, but the render waits for the lock.
+                self.assertTrue(worker.is_alive())
+                self.assertTrue(mock_post.called)
+            worker.join(timeout=10)
+
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(responses[0].status_code, 200)
+        self.assertEqual(responses[0].content, fresh)
+        figure.assert_not_called()
+        mock_cache_set.assert_not_called()
+
     @patch("proxycache.services.analytics.cache_get")
     def test_map_rate_limit_blocks_after_five_requests(self, mock_cache_get):
         fake_img = b"\x89PNG\r\n\x1a\n"
