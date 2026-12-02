@@ -1,21 +1,23 @@
 import io
 import logging
 import os
+import time
 from datetime import datetime
+from datetime import timezone as dt_timezone
 from typing import Optional
 
-import geopandas as gpd
-import matplotlib.colors as mcolors
-import matplotlib.pyplot as plt
-import pandas as pd
 import requests
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.http import require_http_methods
 from django_ratelimit.decorators import ratelimit  # type: ignore[reportMissingTypeStubs]
-from shapely import LineString, MultiLineString
 
 from vvp_app_server.cache_utils import cache_get, cache_set
+
+# geopandas, pandas, matplotlib and shapely are imported inside map() only:
+# this module is loaded by the URLconf in every process (Gunicorn and the
+# qcluster worker), and those libraries add a lot of resident memory for a
+# single, hourly-cached endpoint.
 
 logger = logging.getLogger(__name__)
 
@@ -205,9 +207,12 @@ def map(request: HttpRequest):
     if entry:
         return HttpResponse(entry["data"], content_type="image/png")
 
-    import matplotlib
+    import geopandas as gpd
+    import matplotlib.colors as mcolors
+    import pandas as pd
+    from matplotlib.figure import Figure
+    from shapely import LineString, MultiLineString
 
-    matplotlib.use("Agg")
     url = "https://raw.githubusercontent.com/isellsoap/deutschlandGeoJSON/refs/heads/main/2_bundeslaender/4_niedrig.geo.json"
 
     # Fetch region stats via Plausible v2 API
@@ -270,7 +275,10 @@ def map(request: HttpRequest):
         colors = ["#DB2685", "#EE8FBE", "#3893C0", "#1B7194"]
         colors.reverse()
         cmap = mcolors.ListedColormap(colors)
-        fig, ax = plt.subplots(figsize=(10, 10))
+        # Figure directly, not pyplot: pyplot keeps global state and isn't
+        # thread-safe, and Gunicorn serves requests on several threads.
+        fig = Figure(figsize=(10, 10))
+        ax = fig.subplots()
         ax.set_facecolor("black")
         fig.set_facecolor("#1b7194")
         ax.axis("off")
@@ -293,14 +301,13 @@ def map(request: HttpRequest):
             zorder=3,
         )
         img_io = io.BytesIO()
-        plt.savefig(
+        fig.savefig(
             img_io,
             format="png",
             bbox_inches="tight",
             pad_inches=0,
             facecolor=fig.get_facecolor(),
         )
-        plt.close(fig)
         img_io.seek(0)
         img_data = img_io.getvalue()
 
@@ -357,8 +364,11 @@ def get_delta(page: str, site: str = DEFAULT_SITE):
             wpdata = wpresp.json()
             if wpdata and isinstance(wpdata, list) and len(wpdata) > 0:
                 date = wpdata[0]["date_gmt"]
-                timestamp = pd.to_datetime(date, utc=True).timestamp()
-                return int((pd.Timestamp.now(tz="UTC").timestamp() - timestamp) / 50)
+                # WordPress' date_gmt is naive ISO 8601 in UTC.
+                published = datetime.fromisoformat(date)
+                if published.tzinfo is None:
+                    published = published.replace(tzinfo=dt_timezone.utc)
+                return int((time.time() - published.timestamp()) / 50)
             else:
                 logger.warning(
                     f"WordPress API returned empty data array for slug {slug}"

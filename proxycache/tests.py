@@ -1436,3 +1436,47 @@ class PodcastFeedTest(TestCase):
         response = self.c.get("/proxy/podcastFeed")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(response.json()["episodes"]), 2)
+
+
+class AnalyticsLazyImportTest(TestCase):
+    @patch("proxycache.services.analytics.time.time", return_value=1_704_067_200.0)
+    @patch("proxycache.services.analytics.requests.get")
+    def test_get_delta_parses_wordpress_date_gmt_as_utc(self, mock_get, _now):
+        from proxycache.services.analytics import get_delta
+
+        # 1_704_067_200 is 2024-01-01T00:00:00Z; published 5000 s earlier.
+        for date_gmt in (
+            "2023-12-31T22:36:40",  # WordPress: naive, in UTC
+            "2023-12-31T22:36:40Z",
+            "2023-12-31T23:36:40+01:00",
+        ):
+            with self.subTest(date_gmt=date_gmt):
+                mock_get.return_value = MagicMock(
+                    status_code=200,
+                    text="[...]",
+                    json=lambda d=date_gmt: [{"date_gmt": d}],
+                )
+                self.assertEqual(get_delta("/some-post/"), 100)
+
+    def test_url_loading_does_not_import_heavy_libraries(self):
+        # Every process (Gunicorn and the qcluster worker) loads the URLconf;
+        # geopandas/pandas/matplotlib must only load when /map renders.
+        import subprocess  # nosec B404
+        import sys
+
+        code = (
+            "import os, sys, django;"
+            "os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'vvp_app_server.settings');"
+            "django.setup();"
+            "from django.urls import get_resolver; get_resolver().url_patterns;"
+            "heavy = ('geopandas', 'pandas', 'matplotlib', 'shapely');"
+            "print('heavy=' + ','.join(m for m in heavy if m in sys.modules))"
+        )
+        result = subprocess.run(  # nosec B603
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            check=True,
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        )
+        self.assertEqual(result.stdout.strip().splitlines()[-1], "heavy=")
