@@ -75,6 +75,13 @@ patch_image() {
     local body payload
     payload=$(jq -nc --arg image "$image" '{registry_image: $image}')
     while true; do
+        # Never start a rollout once the deadline has passed (a slow GET or
+        # a retry's sleep may have used it up): the job would fail right
+        # after while the rollout keeps going.
+        if timed_out; then
+            echo "::error::$label: deadline of ${timeout}s reached before the container could be updated; not deploying" >&2
+            exit 1
+        fi
         if body=$(api -X PATCH -d "$payload"); then
             status_of "$body"
             return 0
