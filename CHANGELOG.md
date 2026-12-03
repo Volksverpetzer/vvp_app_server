@@ -12,6 +12,11 @@
 * **Cache read-through under threads** — when a request found a value only in the DB cache, it copied it into memory with `set`, which could overwrite a newer value another thread had just stored via `cache_set` (possible since Gunicorn serves requests on threads in 1.9.0). It now uses `LocMemCache.add`, which is atomic and keeps the newer value. Analytics entries refreshed themselves after 5 minutes anyway, so the effect was short-lived stale data ([#126](https://github.com/Volksverpetzer/vvp_app_server/pull/126))
 
 
+### Chores
+
+* **Dependencies** — geopandas 1.2.1. cryptography 51 waits until atproto allows it (atproto 0.0.75 requires `cryptography<51`) ([#128](https://github.com/Volksverpetzer/vvp_app_server/pull/128))
+
+
 # [1.9.0](https://github.com/Volksverpetzer/vvp_app_server/compare/v1.8.1...v1.9.0) (2026-12-02)
 
 
