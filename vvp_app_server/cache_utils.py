@@ -52,7 +52,13 @@ def cache_get(key: str, default: Any = None) -> Any:
         memory_timeout = expires_at - _now()
         if memory_timeout <= 0:
             return default
-    default_cache.set(key, val, memory_timeout)
+    # add, not set: Gunicorn serves requests on several threads, and another
+    # one may have stored a newer value via cache_set since the DB read above.
+    # LocMemCache.add is atomic and keeps that newer value.
+    if not default_cache.add(key, val, memory_timeout):
+        newer = default_cache.get(key)
+        if newer is not None:
+            return newer
     return val
 
 
