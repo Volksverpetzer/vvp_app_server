@@ -1,9 +1,15 @@
-# [1.9.1](https://github.com/Volksverpetzer/vvp_app_server/compare/v1.9.0...v1.9.1) (unreleased)
+# [1.9.1](https://github.com/Volksverpetzer/vvp_app_server/compare/v1.9.0...v1.9.1) (2026-12-03)
+
+
+### Changes
+
+* **Region map: shares or views** — `/proxy/map` and `/proxy/regions` take `?metric=views|shares` for the app's Geteilt/Gelesen toggle. The default stays `views`, so older app versions get the same map; an unknown value returns 400. Each metric has its own cache key. Views now count the `pageview` and legacy `pageviews` events (like `/stats/`), which picks up app reads sent under the old event name; shares count `Share` events. All 16 states are always listed (0 when there were no events) and Plausible's unknown-region row is dropped. Quartiles are computed over ranks so ties still give four groups. The CSV value column keeps its name `pageviews` for older apps ([#127](https://github.com/Volksverpetzer/vvp_app_server/pull/127))
+  * ⚠️ **Deploy order:** this must be live before an app build with the toggle ships, otherwise the app shows the views map under "Geteilt".
 
 
 ### Bug Fixes
 
-* **Cache read-through under threads** — when a request found a value only in the DB cache, it copied it into memory with `set`, which could overwrite a newer value another thread had just stored via `cache_set` (possible since Gunicorn serves requests on threads in 1.9.0). It now uses `LocMemCache.add`, which is atomic and keeps the newer value. Analytics entries refreshed themselves after 5 minutes anyway, so the effect was short-lived stale data
+* **Cache read-through under threads** — when a request found a value only in the DB cache, it copied it into memory with `set`, which could overwrite a newer value another thread had just stored via `cache_set` (possible since Gunicorn serves requests on threads in 1.9.0). It now uses `LocMemCache.add`, which is atomic and keeps the newer value. Analytics entries refreshed themselves after 5 minutes anyway, so the effect was short-lived stale data ([#126](https://github.com/Volksverpetzer/vvp_app_server/pull/126))
 
 
 # [1.9.0](https://github.com/Volksverpetzer/vvp_app_server/compare/v1.8.1...v1.9.0) (2026-12-02)
