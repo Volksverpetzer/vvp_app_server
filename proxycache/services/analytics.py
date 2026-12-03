@@ -87,6 +87,61 @@ REGION_MAPPING = {
     "SL": {"name": "Saarland", "population": 982000},
 }
 
+# What the region map and ranking count, chosen by the app's toggle via
+# `?metric=`. Both count events in Germany over the last 7 days, per 100,000
+# inhabitants. "views" is the default, so older app versions keep the same map.
+REGION_METRICS = {
+    "views": PAGEVIEW_EVENTS,
+    "shares": ["Share"],
+}
+DEFAULT_REGION_METRIC = "views"
+
+
+def _resolve_region_metric(request: HttpRequest) -> tuple[str, HttpResponse | None]:
+    metric = request.GET.get("metric", DEFAULT_REGION_METRIC)
+    if metric not in REGION_METRICS:
+        return "", JsonResponse({"error": "invalid metric"}, status=400)
+    return metric, None
+
+
+def _fetch_region_counts(metric: str) -> dict[str, float]:
+    """Events per 100,000 inhabitants for every state, keyed by "BE", "HH", ...
+
+    Counts "events" filtered by name rather than the "pageviews" metric, so
+    views also include the custom "pageviews" event older app versions send.
+    States without any event get 0, so they still show on the map and in the
+    ranking; Plausible's row for an unknown region is dropped.
+    """
+    payload = {
+        "site_id": "volksverpetzer.de",
+        "metrics": ["events"],
+        "date_range": "7d",
+        "dimensions": ["visit:region"],
+        "filters": [
+            ["is", "visit:country", ["DE"]],
+            ["is", "event:name", REGION_METRICS[metric]],
+        ],
+    }
+    headers = {"Authorization": f"Bearer {os.environ.get('PLAUSIBLE_TOKEN', '')}"}
+    resp = requests.post(
+        "https://plausible.io/api/v2/query",
+        json=payload,
+        headers=headers,
+        timeout=10,
+    )
+    if resp.status_code != 200:
+        raise ValueError("bad status")
+    counts = {key: 0 for key in REGION_MAPPING}
+    for r in resp.json().get("results", []):
+        parts = str(r["dimensions"][0] or "").split("-")
+        key = parts[1] if len(parts) > 1 else parts[0]
+        if key in counts:
+            counts[key] = r["metrics"][0]
+    return {
+        key: count / (REGION_MAPPING[key]["population"] / 10**5)
+        for key, count in counts.items()
+    }
+
 
 @require_http_methods(["GET"])
 def shares(request: HttpRequest, path: Optional[str] = None) -> HttpResponse:
@@ -203,10 +258,13 @@ def links(request: HttpRequest, remaining: str) -> HttpResponse:
 @ratelimit(key="ip", rate="5/m", method=["GET"], block=True)
 @ratelimit(key="ip", rate="30/h", method=["GET"], block=True)
 def map(request: HttpRequest):
-    # Fixed key — map takes no query parameters; including the query string
-    # would create separate cache entries per spurious parameter and defeat
-    # the DoS mitigation entirely.
-    cache_key = "analytics:map"
+    metric, err = _resolve_region_metric(request)
+    if err:
+        return err
+    # One key per metric, not the query string: other parameters (the app's
+    # `week` cache buster, spurious ones) would otherwise create separate
+    # cache entries and defeat the DoS mitigation entirely.
+    cache_key = f"analytics:map:{metric}"
     entry = cache_get(cache_key)
 
     if entry:
@@ -220,58 +278,27 @@ def map(request: HttpRequest):
 
     url = "https://raw.githubusercontent.com/isellsoap/deutschlandGeoJSON/refs/heads/main/2_bundeslaender/4_niedrig.geo.json"
 
-    # Fetch region stats via Plausible v2 API
-    bearer = f"Bearer {os.environ.get('PLAUSIBLE_TOKEN', '')}"
-    headers = {"Authorization": bearer}
-    payload = {
-        "site_id": "volksverpetzer.de",
-        "metrics": ["pageviews"],
-        "date_range": "7d",
-        "dimensions": ["visit:region"],
-        "filters": [["is", "visit:country", ["DE"]]],
-    }
     try:
         geo_resp = requests.get(url, timeout=15)
         geo_resp.raise_for_status()
         germany = gpd.read_file(io.BytesIO(geo_resp.content))
-        resp = requests.post(
-            "https://plausible.io/api/v2/query",
-            json=payload,
-            headers=headers,
-            timeout=10,
-        )
-        if resp.status_code != 200:
-            raise ValueError("bad status")
-        results = resp.json().get("results", [])
-
-        # Process data and normalize by population - match regions function logic
-        processed_data = []
-        for r in results:
-            region_code = r["dimensions"][0]
-            parts = region_code.split("-")
-            key = parts[1] if len(parts) > 1 else region_code
-            pageviews = r["metrics"][0]
-
-            # Get population data for normalization
-            region_info = REGION_MAPPING.get(key, {"population": 1})
-            # Normalize pageviews per 100k population (same formula as convert_to_csv)
-            normalized_pageviews = pageviews / (region_info["population"] / 10**5)
-
-            processed_data.append(
-                {
-                    "region": key,
-                    "pageviews": pageviews,
-                    "normalized_pageviews": normalized_pageviews,
-                }
-            )
+        normalized = _fetch_region_counts(metric)
+        processed_data = [
+            {"region": key, "normalized": value} for key, value in normalized.items()
+        ]
 
         data = pd.DataFrame(processed_data)
         germany["id"] = germany["id"].astype(str).str.split("-").str[1]
         germany = germany.merge(data, left_on="id", right_on="region", how="left")
 
-        # Use normalized pageviews for quartile calculation instead of raw pageviews
+        # Quartiles of the per-capita values. Ranked first, so ties (several
+        # states with 0 shares) still give four groups of equal size instead
+        # of fewer groups whose colors no longer match the app's legend.
         germany["quartile"] = pd.qcut(
-            germany["normalized_pageviews"], 4, labels=False, duplicates="drop"
+            germany["normalized"].rank(method="first"),
+            4,
+            labels=False,
+            duplicates="drop",
         )
 
         # Highest quartile first. Must match `regionMapColors` in
@@ -484,33 +511,16 @@ def faves(request: HttpRequest, remaining: str) -> JsonResponse | HttpResponse:
 
 @require_http_methods(["GET"])
 def regions(request: HttpRequest) -> JsonResponse | HttpResponse:
-    """Endpoint /api/regions returning CSV"""
-    cache_key = "analytics:regions:" + request.get_full_path()
+    """Endpoint /proxy/regions returning CSV"""
+    metric, err = _resolve_region_metric(request)
+    if err:
+        return err
+    # One key per metric, like /map, so spurious parameters can't add entries.
+    cache_key = f"analytics:regions:{metric}"
     entry = cache_get(cache_key)
     cached = entry.get("data") if entry else None
-    headers = {"Authorization": "Bearer " + os.environ["PLAUSIBLE_TOKEN"]}
-    payload = {
-        "site_id": "volksverpetzer.de",
-        "metrics": ["pageviews"],
-        "date_range": "7d",
-        "dimensions": ["visit:region"],
-        "filters": [["is", "visit:country", ["DE"]]],
-    }
     try:
-        resp = requests.post(
-            "https://plausible.io/api/v2/query",
-            json=payload,
-            headers=headers,
-            timeout=10,
-        )
-        if resp.status_code != 200:
-            raise ValueError("bad status")
-        v2data = resp.json().get("results", [])
-        data = [
-            {"region": r["dimensions"][0], "pageviews": r["metrics"][0]} for r in v2data
-        ]
-        csv = convert_to_csv(data)
-        result = csv
+        result = convert_to_csv(_fetch_region_counts(metric))
         cache_set(
             cache_key, {"data": result, "fetched_at": timezone.now()}, 60 * 60 * 24
         )
@@ -526,14 +536,12 @@ def regions(request: HttpRequest) -> JsonResponse | HttpResponse:
         return HttpResponse(status=502)
 
 
-def convert_to_csv(jsonData: list[dict[str, int]]) -> str:
+def convert_to_csv(normalized: dict[str, float]) -> str:
+    # The value column keeps its old name, "pageviews", so older app versions
+    # can still read it; it holds whichever metric was asked for.
     headers = ["region", "name", "pageviews"]
-    rows = []
-    for item in jsonData:
-        reg = str(item.get("region", ""))
-        parts = reg.split("-")
-        key = parts[1] if len(parts) > 1 else reg
-        region = REGION_MAPPING.get(key, {"name": reg, "population": 1})
-        pv = item.get("pageviews", 0) / (region["population"] / 10**5)
-        rows.append(f"{reg.replace('-', '.')},{region['name']},{pv}")
+    rows = [
+        f"DE.{key},{REGION_MAPPING[key]['name']},{value}"
+        for key, value in normalized.items()
+    ]
     return "\n".join([",".join(headers)] + rows)

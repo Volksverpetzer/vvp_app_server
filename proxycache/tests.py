@@ -1052,6 +1052,89 @@ class AnalyticsMapTest(TestCase):
         self.assertEqual(seen[-3:], ["#3893C0", "#EE8FBE", "#DB2685"])
         self.assertIn("#1B7194", seen[:-3])
 
+    @patch("proxycache.services.analytics.cache_get")
+    @override_settings(RATELIMIT_ENABLE=False)
+    def test_map_caches_each_metric_under_its_own_key(self, mock_cache_get):
+        mock_cache_get.return_value = {"data": b"\x89PNG"}
+        self.client.get(reverse("map") + "?week=1")
+        self.client.get(reverse("map") + "?metric=shares&week=2")
+        self.assertEqual(
+            [c.args[0] for c in mock_cache_get.call_args_list],
+            ["analytics:map:views", "analytics:map:shares"],
+        )
+
+    @override_settings(RATELIMIT_ENABLE=False)
+    def test_map_rejects_unknown_metric(self):
+        response = self.client.get(reverse("map") + "?metric=foo")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json(), {"error": "invalid metric"})
+
+
+class AnalyticsRegionsTest(TestCase):
+    def setUp(self):
+        self.client = Client()
+
+    def _plausible(self, results):
+        return MagicMock(status_code=200, json=lambda: {"results": results})
+
+    @patch("proxycache.services.analytics.cache_set")
+    @patch("proxycache.services.analytics.cache_get", return_value=None)
+    @patch("proxycache.services.analytics.requests.post")
+    def test_views_are_the_default_and_count_both_pageview_events(
+        self, mock_post, _mock_cache_get, _mock_cache_set
+    ):
+        mock_post.return_value = self._plausible(
+            [{"dimensions": ["DE-HB"], "metrics": [68]}]
+        )
+        response = self.client.get(reverse("regions"))
+        self.assertEqual(response.status_code, 200)
+        payload = mock_post.call_args.kwargs["json"]
+        self.assertEqual(payload["metrics"], ["events"])
+        self.assertIn(
+            ["is", "event:name", ["pageview", "pageviews"]], payload["filters"]
+        )
+        rows = response.content.decode().split("\n")
+        self.assertEqual(rows[0], "region,name,pageviews")
+        self.assertIn("DE.HB,Bremen,10.0", rows)
+
+    @patch("proxycache.services.analytics.cache_set")
+    @patch("proxycache.services.analytics.cache_get", return_value=None)
+    @patch("proxycache.services.analytics.requests.post")
+    def test_shares_list_every_state_and_drop_unknown_region(
+        self, mock_post, _mock_cache_get, mock_cache_set
+    ):
+        from proxycache.services.analytics import REGION_MAPPING
+
+        mock_post.return_value = self._plausible(
+            [
+                {"dimensions": ["DE-HE"], "metrics": [107]},
+                {"dimensions": [None], "metrics": [3]},
+            ]
+        )
+        response = self.client.get(reverse("regions") + "?metric=shares")
+        self.assertEqual(response.status_code, 200)
+        payload = mock_post.call_args.kwargs["json"]
+        self.assertIn(["is", "event:name", ["Share"]], payload["filters"])
+        rows = response.content.decode().split("\n")[1:]
+        # All 16 states, the ones without shares at 0, no unknown-region row.
+        self.assertEqual(len(rows), len(REGION_MAPPING))
+        self.assertTrue(all(row.startswith("DE.") for row in rows))
+        self.assertIn("DE.SL,Saarland,0.0", rows)
+        self.assertEqual(mock_cache_set.call_args.args[0], "analytics:regions:shares")
+
+    def test_regions_rejects_unknown_metric(self):
+        response = self.client.get(reverse("regions") + "?metric=foo")
+        self.assertEqual(response.status_code, 400)
+
+    @patch("proxycache.services.analytics.cache_get")
+    @patch("proxycache.services.analytics.requests.post")
+    def test_regions_serves_cache_when_plausible_fails(self, mock_post, mock_cache_get):
+        mock_cache_get.return_value = {"data": "region,name,pageviews\nDE.BE,Berlin,1"}
+        mock_post.return_value = MagicMock(status_code=500)
+        response = self.client.get(reverse("regions") + "?metric=shares")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("DE.BE,Berlin,1", response.content.decode())
+
 
 class CacheUtilsTest(TestCase):
     def test_cache_get_warms_memory_from_persistent(self):
