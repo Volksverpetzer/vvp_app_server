@@ -1165,7 +1165,7 @@ class CacheUtilsTest(TestCase):
         with (
             patch.object(cache_utils, "_now", return_value=read_at),
             patch.object(
-                cache_utils.default_cache, "set", wraps=cache_utils.default_cache.set
+                cache_utils.default_cache, "add", wraps=cache_utils.default_cache.add
             ) as memory_set,
         ):
             value = cache_utils.cache_get(key)
@@ -1207,7 +1207,7 @@ class CacheUtilsTest(TestCase):
         caches["default"].delete(key)
         caches["persistent"].set(key, {"x": 1}, 60 * 60)
         with patch.object(
-            cache_utils.default_cache, "set", wraps=cache_utils.default_cache.set
+            cache_utils.default_cache, "add", wraps=cache_utils.default_cache.add
         ) as memory_set:
             self.assertEqual(cache_utils.cache_get(key), {"x": 1})
         memory_set.assert_not_called()
@@ -1229,6 +1229,32 @@ class CacheUtilsTest(TestCase):
                 caches["default"].delete(key)
                 caches["persistent"].set(key, legacy, 60)
                 self.assertEqual(cache_utils.cache_get(key), legacy)
+
+    def test_cache_get_read_through_keeps_newer_value_from_another_thread(self):
+        from django.core.cache import caches
+        from vvp_app_server import cache_utils
+
+        # Thread A misses memory and reads the old DB entry; meanwhile thread
+        # B stores a newer value. A must not put the old value back in memory.
+        key = "test_race_key"
+        caches["default"].delete(key)
+        cache_utils.cache_set(key, {"v": "old"}, 60 * 60)
+        caches["default"].delete(key)
+
+        real_db_get = cache_utils.persistent_cache.get
+
+        def db_get_then_other_thread_writes(*args, **kwargs):
+            stored = real_db_get(*args, **kwargs)
+            cache_utils.cache_set(key, {"v": "new"}, 60 * 60)  # thread B
+            return stored
+
+        with patch.object(
+            cache_utils.persistent_cache,
+            "get",
+            side_effect=db_get_then_other_thread_writes,
+        ):
+            self.assertEqual(cache_utils.cache_get(key), {"v": "new"})
+        self.assertEqual(caches["default"].get(key), {"v": "new"})
 
     def test_cache_response_replays_list_body(self):
         import json
