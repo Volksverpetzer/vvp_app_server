@@ -1820,3 +1820,116 @@ class VideoStorageTest(TestCase):
         mock_requests.put.return_value.status_code = 503
         with patch.dict(os.environ, VIDEO_ENV):
             self.assertFalse(video_storage.upload_reel("https://x/v.mp4", "p.mp4"))
+
+
+def _reel(post_id: str, media_type: str = "VIDEO") -> dict:
+    return {
+        "id": post_id,
+        "media_type": media_type,
+        "media_url": f"https://scontent.cdninstagram.com/{post_id}.mp4?oe=1",
+        "thumbnail_url": f"https://scontent.cdninstagram.com/{post_id}.jpg",
+    }
+
+
+@patch("proxycache.services.insta_feed.video_storage_configured", return_value=True)
+@patch("proxycache.services.insta_feed.upload_reel")
+@patch.dict(os.environ, VIDEO_ENV)
+class AttachReelVideoUrlsTest(TestCase):
+    def setUp(self):
+        from django.core.cache import cache
+
+        cache.clear()
+
+    def _attach(self, posts):
+        from proxycache.services.insta_feed import attach_reel_video_urls
+
+        return attach_reel_video_urls(posts, "volksverpetzer")
+
+    def test_attach_skips_when_not_configured(self, mock_upload, mock_configured):
+        mock_configured.return_value = False
+        posts = self._attach([_reel("10")])
+        self.assertNotIn("video_url", posts[0])
+        mock_upload.assert_not_called()
+
+    def test_attach_uses_existing_record(self, mock_upload, _configured):
+        MirroredReel.objects.create(
+            account="volksverpetzer", post_id="10", path="reels/volksverpetzer/10.mp4"
+        )
+        posts = self._attach([_reel("10")])
+        self.assertEqual(
+            posts[0]["video_url"],
+            "https://vvp-video.b-cdn.net/reels/volksverpetzer/10.mp4",
+        )
+        mock_upload.assert_not_called()
+
+    def test_attach_uploads_new_reel_and_records_it(self, mock_upload, _configured):
+        mock_upload.return_value = True
+        posts = self._attach([_reel("11")])
+        mock_upload.assert_called_once_with(
+            "https://scontent.cdninstagram.com/11.mp4?oe=1",
+            "reels/volksverpetzer/11.mp4",
+        )
+        self.assertTrue(
+            MirroredReel.objects.filter(account="volksverpetzer", post_id="11").exists()
+        )
+        self.assertEqual(
+            posts[0]["video_url"],
+            "https://vvp-video.b-cdn.net/reels/volksverpetzer/11.mp4",
+        )
+
+    def test_attach_failed_upload_leaves_no_url(self, mock_upload, _configured):
+        mock_upload.return_value = False
+        posts = self._attach([_reel("12")])
+        self.assertNotIn("video_url", posts[0])
+        self.assertFalse(MirroredReel.objects.exists())
+
+    def test_attach_caps_uploads_per_request(self, mock_upload, _configured):
+        mock_upload.return_value = True
+        posts = self._attach([_reel(str(i)) for i in range(5)])
+        self.assertEqual(mock_upload.call_count, 3)
+        self.assertEqual(sum("video_url" in p for p in posts), 3)
+
+    def test_attach_ignores_images(self, mock_upload, _configured):
+        posts = self._attach([_reel("1", "IMAGE"), _reel("2", "CAROUSEL_ALBUM")])
+        mock_upload.assert_not_called()
+        self.assertFalse(any("video_url" in p for p in posts))
+
+    @patch("proxycache.services.insta_feed.refreshInstaToken")
+    @patch("proxycache.services.insta_feed.requests.get")
+    def test_insta_feed_adds_video_url_before_proxying(
+        self, mock_get, mock_refresh, mock_upload, _configured
+    ):
+        mock_upload.return_value = True
+        mock_get.return_value.json.return_value = {"data": [_reel("13")]}
+        mock_refresh.return_value = ("dummy_token", 3600)  # nosec
+        InstaToken.objects.create(token="dummy_token", expires_in=3600)  # nosec
+        response = Client().get("/proxy/instaFeed")
+        self.assertEqual(response.status_code, 200)
+        post = response.json()["data"][0]
+        self.assertEqual(
+            post["video_url"],
+            "https://vvp-video.b-cdn.net/reels/volksverpetzer/13.mp4",
+        )
+        self.assertIn("/proxy/media_url", post["media_url"])
+        self.assertEqual(
+            mock_upload.call_args.args[0],
+            "https://scontent.cdninstagram.com/13.mp4?oe=1",
+        )
+
+    @patch("proxycache.services.insta_feed.refreshInstaToken")
+    @patch("proxycache.services.insta_feed.requests.get")
+    def test_insta_by_id_adds_video_url(
+        self, mock_get, mock_refresh, mock_upload, _configured
+    ):
+        MirroredReel.objects.create(
+            account="volksverpetzer", post_id="14", path="reels/volksverpetzer/14.mp4"
+        )
+        mock_get.return_value.json.return_value = _reel("14")
+        mock_refresh.return_value = ("dummy_token", 3600)  # nosec
+        InstaToken.objects.create(token="dummy_token", expires_in=3600)  # nosec
+        response = Client().get("/proxy/instaById/14")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json()["video_url"],
+            "https://vvp-video.b-cdn.net/reels/volksverpetzer/14.mp4",
+        )

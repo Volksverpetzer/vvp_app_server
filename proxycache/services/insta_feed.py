@@ -3,14 +3,26 @@ import time
 from datetime import timedelta
 
 import requests
+from django.db import IntegrityError
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.utils.timezone import now
 
 from proxycache.helper import replace_media_urls_for_posts
-from proxycache.models import InstaToken
+from proxycache.models import InstaToken, MirroredReel
+from proxycache.services.video_storage import (
+    reel_path,
+    reel_public_url,
+    upload_reel,
+    video_storage_configured,
+)
 from vvp_app_server.cache_utils import cache_response
 
 DEFAULT_ACCOUNT = "volksverpetzer"
+
+# Copying a Reel to Bunny means streaming the whole video through this
+# request; cap it so a feed build stays fast. The rest follow on the next
+# build (the feed is cached for 10 minutes).
+MAX_REEL_UPLOADS_PER_REQUEST = 3
 
 # Supported Instagram accounts and the env var holding their initial token
 # (env var names, not secrets: hence the bandit B105 suppressions).
@@ -27,6 +39,51 @@ def _resolve_account(request: HttpRequest) -> tuple[str, JsonResponse | None]:
     if account not in ACCOUNTS:
         return "", JsonResponse({"error": "invalid account"}, status=400)
     return account, None
+
+
+def attach_reel_video_urls(posts: list, account: str) -> list:
+    """Give every Reel (VIDEO post) a stable video_url on our Bunny video
+    zone, copying its video there first if that hasn't happened yet. A Reel
+    that isn't copied (upload failed, or over the per-request cap) gets no
+    video_url, and the app leaves it out. Must run on Meta's raw media_url,
+    before replace_media_urls_for_posts() rewrites it into a proxy link."""
+    if not video_storage_configured():
+        return posts
+    reels = [
+        post
+        for post in posts
+        if isinstance(post, dict)
+        and post.get("media_type") == "VIDEO"
+        and post.get("id")
+    ]
+    if not reels:
+        return posts
+    mirrored = dict(
+        MirroredReel.objects.filter(
+            account=account, post_id__in=[str(post["id"]) for post in reels]
+        ).values_list("post_id", "path")
+    )
+    uploads = 0
+    for post in reels:
+        post_id = str(post["id"])
+        path = mirrored.get(post_id)
+        if path is None:
+            media_url = post.get("media_url")
+            if not isinstance(media_url, str) or (
+                uploads >= MAX_REEL_UPLOADS_PER_REQUEST
+            ):
+                continue
+            uploads += 1
+            path = reel_path(account, post_id)
+            if not upload_reel(media_url, path):
+                continue
+            try:
+                MirroredReel.objects.create(account=account, post_id=post_id, path=path)
+            except IntegrityError:
+                # A parallel request copied it at the same time: same path.
+                pass
+        post["video_url"] = reel_public_url(path)
+    return posts
 
 
 @cache_response(lambda request, *args, **kwargs: request.get_full_path(), 60 * 10)
@@ -66,6 +123,7 @@ def instaFeed(request: HttpRequest) -> JsonResponse | HttpResponse:
         return HttpResponse(status=500)
     posts = raw_data.get("data")
     if isinstance(posts, list):
+        posts = attach_reel_video_urls(posts, account)
         raw_data["data"] = replace_media_urls_for_posts(posts, request, account)
     raw_data.pop("paging", None)
     raw_data["timestamp"] = time.time()
@@ -102,6 +160,8 @@ def instaById(request: HttpRequest, id: str) -> JsonResponse | HttpResponse:
         return HttpResponse(status=502)
     if not isinstance(raw_data, dict):
         return JsonResponse(raw_data, safe=False)
+    raw_data.setdefault("id", id)
+    attach_reel_video_urls([raw_data], account)
     raw_data["timestamp"] = time.time()
     return JsonResponse(raw_data)
 
