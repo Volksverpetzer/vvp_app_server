@@ -1743,3 +1743,82 @@ class MirroredReelTest(TestCase):
             account="pruefpunkt", post_id="1", path="reels/pruefpunkt/1.mp4"
         )
         self.assertEqual(MirroredReel.objects.count(), 2)
+
+
+VIDEO_ENV = {
+    "BUNNY_VIDEO_STORAGE_ZONE": "vvp-video",
+    "BUNNY_VIDEO_STORAGE_HOST": "storage.bunnycdn.com",
+    "BUNNY_VIDEO_STORAGE_KEY": "test-key",  # nosec B105
+    "BUNNY_VIDEO_PUBLIC_URL": "https://vvp-video.b-cdn.net",
+}
+
+
+class VideoStorageTest(TestCase):
+    def test_configured_false_when_any_env_missing(self):
+        from proxycache.services import video_storage
+
+        for missing in VIDEO_ENV:
+            env = {**VIDEO_ENV, missing: " "}
+            with patch.dict(os.environ, env):
+                self.assertFalse(video_storage.video_storage_configured(), missing)
+
+    def test_configured_true_when_all_set(self):
+        from proxycache.services import video_storage
+
+        with patch.dict(os.environ, VIDEO_ENV):
+            self.assertTrue(video_storage.video_storage_configured())
+
+    def test_reel_path_and_url(self):
+        from proxycache.services import video_storage
+
+        path = video_storage.reel_path("pruefpunkt", "179")
+        self.assertEqual(path, "reels/pruefpunkt/179.mp4")
+        with patch.dict(os.environ, VIDEO_ENV):
+            self.assertEqual(
+                video_storage.reel_public_url(path),
+                "https://vvp-video.b-cdn.net/reels/pruefpunkt/179.mp4",
+            )
+
+    @patch("proxycache.services.video_storage.requests")
+    def test_upload_streams_to_bunny(self, mock_requests):
+        from proxycache.services import video_storage
+
+        mock_requests.RequestException = requests.RequestException
+        source = mock_requests.get.return_value.__enter__.return_value
+        source.iter_content.return_value = iter([b"a", b"b"])
+        mock_requests.put.return_value.status_code = 201
+        with patch.dict(os.environ, VIDEO_ENV):
+            ok = video_storage.upload_reel(
+                "https://scontent.cdninstagram.com/v.mp4?oe=1",
+                "reels/pruefpunkt/179.mp4",
+            )
+        self.assertTrue(ok)
+        self.assertTrue(mock_requests.get.call_args.kwargs["stream"])
+        put = mock_requests.put.call_args
+        self.assertEqual(
+            put.args[0],
+            "https://storage.bunnycdn.com/vvp-video/reels/pruefpunkt/179.mp4",
+        )
+        self.assertEqual(put.kwargs["headers"]["AccessKey"], "test-key")
+        self.assertNotIsInstance(put.kwargs["data"], bytes)
+
+    @patch("proxycache.services.video_storage.requests")
+    def test_upload_returns_false_on_source_error(self, mock_requests):
+        from proxycache.services import video_storage
+
+        mock_requests.RequestException = requests.RequestException
+        mock_requests.get.side_effect = requests.ConnectionError("boom")
+        with patch.dict(os.environ, VIDEO_ENV):
+            self.assertFalse(video_storage.upload_reel("https://x/v.mp4", "p.mp4"))
+        mock_requests.put.assert_not_called()
+
+    @patch("proxycache.services.video_storage.requests")
+    def test_upload_returns_false_on_bunny_5xx(self, mock_requests):
+        from proxycache.services import video_storage
+
+        mock_requests.RequestException = requests.RequestException
+        source = mock_requests.get.return_value.__enter__.return_value
+        source.iter_content.return_value = iter([b"a"])
+        mock_requests.put.return_value.status_code = 503
+        with patch.dict(os.environ, VIDEO_ENV):
+            self.assertFalse(video_storage.upload_reel("https://x/v.mp4", "p.mp4"))
