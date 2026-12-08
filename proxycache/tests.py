@@ -5,6 +5,8 @@ from unittest.mock import MagicMock, patch
 
 import requests
 
+from django.db import IntegrityError, transaction
+
 from django.test import Client, RequestFactory, TestCase, override_settings
 from django.urls import reverse
 
@@ -15,7 +17,7 @@ from proxycache.helper import (
     replace_media_urls,
     replace_media_urls_for_posts,
 )
-from proxycache.models import InstaToken, TiktokToken
+from proxycache.models import InstaToken, MirroredReel, TiktokToken
 
 # Create your tests here.
 
@@ -1726,3 +1728,18 @@ class AnalyticsLazyImportTest(TestCase):
             cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         )
         self.assertEqual(result.stdout.strip().splitlines()[-1], "heavy=")
+
+
+class MirroredReelTest(TestCase):
+    def test_mirrored_reel_unique_per_account(self):
+        MirroredReel.objects.create(
+            account="volksverpetzer", post_id="1", path="reels/volksverpetzer/1.mp4"
+        )
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            MirroredReel.objects.create(
+                account="volksverpetzer", post_id="1", path="x"
+            )
+        MirroredReel.objects.create(
+            account="pruefpunkt", post_id="1", path="reels/pruefpunkt/1.mp4"
+        )
+        self.assertEqual(MirroredReel.objects.count(), 2)

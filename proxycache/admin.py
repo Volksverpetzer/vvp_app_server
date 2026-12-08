@@ -9,7 +9,7 @@ from django.template.response import TemplateResponse
 from django.urls import path
 from django.utils.translation import gettext_lazy as _
 
-from proxycache.models import InstaToken
+from proxycache.models import InstaToken, MirroredReel
 
 
 @admin.register(InstaToken)
@@ -82,3 +82,18 @@ def _get_admin_urls():
 if not getattr(admin.site.get_urls, "_vvp_patched", False):
     admin.site.get_urls = _get_admin_urls()
     admin.site.get_urls._vvp_patched = True
+
+
+@admin.register(MirroredReel)
+class MirroredReelAdmin(admin.ModelAdmin):
+    """Reels copied to the Bunny video storage zone (read-only)."""
+
+    list_display = ("account", "post_id", "created_at")
+    list_filter = ("account",)
+    readonly_fields = ("account", "post_id", "path", "created_at")
+
+    def has_add_permission(self, request: HttpRequest) -> bool:
+        return False
+
+    def has_change_permission(self, request: HttpRequest, obj=None) -> bool:
+        return False
