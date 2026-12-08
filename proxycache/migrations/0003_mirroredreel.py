@@ -4,23 +4,34 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
-
     dependencies = [
-        ('proxycache', '0002_instatoken_account'),
+        ("proxycache", "0002_instatoken_account"),
     ]
 
     operations = [
         migrations.CreateModel(
-            name='MirroredReel',
+            name="MirroredReel",
             fields=[
-                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
-                ('account', models.CharField(max_length=100)),
-                ('post_id', models.CharField(max_length=100)),
-                ('path', models.CharField(max_length=255)),
-                ('created_at', models.DateTimeField(auto_now_add=True)),
+                (
+                    "id",
+                    models.BigAutoField(
+                        auto_created=True,
+                        primary_key=True,
+                        serialize=False,
+                        verbose_name="ID",
+                    ),
+                ),
+                ("account", models.CharField(max_length=100)),
+                ("post_id", models.CharField(max_length=100)),
+                ("path", models.CharField(max_length=255)),
+                ("created_at", models.DateTimeField(auto_now_add=True)),
             ],
             options={
-                'constraints': [models.UniqueConstraint(fields=('account', 'post_id'), name='unique_mirrored_reel')],
+                "constraints": [
+                    models.UniqueConstraint(
+                        fields=("account", "post_id"), name="unique_mirrored_reel"
+                    )
+                ],
             },
         ),
     ]

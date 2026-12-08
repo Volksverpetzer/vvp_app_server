@@ -1736,9 +1736,7 @@ class MirroredReelTest(TestCase):
             account="volksverpetzer", post_id="1", path="reels/volksverpetzer/1.mp4"
         )
         with self.assertRaises(IntegrityError), transaction.atomic():
-            MirroredReel.objects.create(
-                account="volksverpetzer", post_id="1", path="x"
-            )
+            MirroredReel.objects.create(account="volksverpetzer", post_id="1", path="x")
         MirroredReel.objects.create(
             account="pruefpunkt", post_id="1", path="reels/pruefpunkt/1.mp4"
         )
