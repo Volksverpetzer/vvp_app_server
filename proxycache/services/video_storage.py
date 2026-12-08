@@ -56,13 +56,19 @@ def upload_reel(source_url: str, path: str) -> bool:
     try:
         with requests.get(source_url, stream=True, timeout=(5, 30)) as source:
             source.raise_for_status()
+            headers = {
+                "AccessKey": _env("BUNNY_VIDEO_STORAGE_KEY"),
+                "Content-Type": "video/mp4",
+            }
+            # With the length known, requests sends a plain upload instead of
+            # a chunked one, and Bunny can reject a body that comes up short.
+            length = source.headers.get("Content-Length")
+            if isinstance(length, str) and length.isdigit():
+                headers["Content-Length"] = length
             response = requests.put(
                 upload_url,
                 data=source.iter_content(CHUNK_SIZE),
-                headers={
-                    "AccessKey": _env("BUNNY_VIDEO_STORAGE_KEY"),
-                    "Content-Type": "video/mp4",
-                },
+                headers=headers,
                 timeout=(5, 120),
             )
     except requests.RequestException as error:

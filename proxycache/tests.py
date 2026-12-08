@@ -1933,3 +1933,39 @@ class AttachReelVideoUrlsTest(TestCase):
             response.json()["video_url"],
             "https://vvp-video.b-cdn.net/reels/volksverpetzer/14.mp4",
         )
+
+
+class ReelUploadLimitsTest(TestCase):
+    @patch("proxycache.services.video_storage.requests")
+    def test_upload_forwards_source_content_length(self, mock_requests):
+        from proxycache.services import video_storage
+
+        mock_requests.RequestException = requests.RequestException
+        source = mock_requests.get.return_value.__enter__.return_value
+        source.headers = {"Content-Length": "1234"}
+        source.iter_content.return_value = iter([b"a"])
+        mock_requests.put.return_value.status_code = 201
+        with patch.dict(os.environ, VIDEO_ENV):
+            video_storage.upload_reel("https://x/v.mp4", "p.mp4")
+        headers = mock_requests.put.call_args.kwargs["headers"]
+        self.assertEqual(headers["Content-Length"], "1234")
+
+    @patch("proxycache.services.insta_feed.video_storage_configured", return_value=True)
+    @patch("proxycache.services.insta_feed.upload_reel")
+    @patch("proxycache.services.insta_feed.time.monotonic")
+    @patch.dict(os.environ, VIDEO_ENV)
+    def test_attach_starts_no_upload_after_time_budget(
+        self, mock_monotonic, mock_upload, _configured
+    ):
+        from proxycache.services.insta_feed import (
+            REEL_UPLOAD_TIME_BUDGET_SECONDS,
+            attach_reel_video_urls,
+        )
+
+        mock_upload.return_value = True
+        # Start, check before 1st upload, check before 2nd upload (too late).
+        mock_monotonic.side_effect = [0, 0, REEL_UPLOAD_TIME_BUDGET_SECONDS + 1]
+        posts = attach_reel_video_urls([_reel("1"), _reel("2")], "volksverpetzer")
+        self.assertEqual(mock_upload.call_count, 1)
+        self.assertIn("video_url", posts[0])
+        self.assertNotIn("video_url", posts[1])

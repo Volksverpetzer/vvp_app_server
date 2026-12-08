@@ -23,6 +23,9 @@ DEFAULT_ACCOUNT = "volksverpetzer"
 # request; cap it so a feed build stays fast. The rest follow on the next
 # build (the feed is cached for 10 minutes).
 MAX_REEL_UPLOADS_PER_REQUEST = 3
+# The read timeouts are per read, so a slowly trickling download has no end;
+# start no further upload once a feed build has spent this long on them.
+REEL_UPLOAD_TIME_BUDGET_SECONDS = 20
 
 # Supported Instagram accounts and the env var holding their initial token
 # (env var names, not secrets: hence the bandit B105 suppressions).
@@ -64,13 +67,16 @@ def attach_reel_video_urls(posts: list, account: str) -> list:
         ).values_list("post_id", "path")
     )
     uploads = 0
+    started = time.monotonic()
     for post in reels:
         post_id = str(post["id"])
         path = mirrored.get(post_id)
         if path is None:
             media_url = post.get("media_url")
-            if not isinstance(media_url, str) or (
-                uploads >= MAX_REEL_UPLOADS_PER_REQUEST
+            if (
+                not isinstance(media_url, str)
+                or uploads >= MAX_REEL_UPLOADS_PER_REQUEST
+                or time.monotonic() - started > REEL_UPLOAD_TIME_BUDGET_SECONDS
             ):
                 continue
             uploads += 1
