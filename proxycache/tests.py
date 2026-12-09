@@ -1874,9 +1874,11 @@ def _reel(post_id: str, media_type: str = "VIDEO") -> dict:
 @patch.dict(os.environ, VIDEO_ENV)
 class AttachReelVideoUrlsTest(TestCase):
     def setUp(self):
-        from django.core.cache import cache
+        # instaFeed/instaById cache responses in both layers (cache_response).
+        from django.core.cache import caches
 
-        cache.clear()
+        caches["default"].clear()
+        caches["persistent"].clear()
 
     def _attach(self, posts):
         from proxycache.services.insta_feed import attach_reel_video_urls
@@ -2020,6 +2022,51 @@ class ReelUploadLimitsTest(TestCase):
         with patch.dict(os.environ, VIDEO_ENV):
             ok = video_storage.upload_reel("https://x/v.mp4", "p.mp4", deadline=50)
         self.assertFalse(ok)
+
+    @patch("proxycache.services.video_storage.requests.put")
+    @patch("proxycache.services.video_storage.requests.get")
+    def test_upload_gives_up_at_deadline_when_download_stalls(self, mock_get, mock_put):
+        """A read that blocks (Meta stops sending mid-download) must not
+        outlast the deadline by the 30 s read timeout."""
+        import threading
+
+        from proxycache.services import video_storage
+
+        closed = threading.Event()
+
+        class StallingSource:
+            headers = {}
+
+            def raise_for_status(self):
+                pass
+
+            def iter_content(self, _size):
+                yield b"a"
+                # Blocks like a stalled socket read until the response is
+                # closed, then fails the way a closed connection does.
+                if not closed.wait(timeout=10):
+                    raise AssertionError("read was never interrupted")
+                raise requests.exceptions.ChunkedEncodingError("connection closed")
+
+            def close(self):
+                closed.set()
+
+        mock_get.return_value.__enter__.return_value = StallingSource()
+
+        def consume(*_args, **kwargs):
+            list(kwargs["data"])
+            return MagicMock(status_code=201)
+
+        mock_put.side_effect = consume
+        started = time.monotonic()
+        with patch.dict(os.environ, VIDEO_ENV):
+            with self.assertLogs("proxycache.services.video_storage", "WARNING"):
+                ok = video_storage.upload_reel(
+                    "https://x/v.mp4", "p.mp4", deadline=started + 0.3
+                )
+        self.assertFalse(ok)
+        self.assertTrue(closed.is_set())
+        self.assertLess(time.monotonic() - started, 3)
 
     @patch("proxycache.services.insta_feed.video_storage_configured", return_value=True)
     @patch("proxycache.services.insta_feed.upload_reel")
