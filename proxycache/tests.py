@@ -1,9 +1,11 @@
 import os
 import time
 import urllib.parse
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import requests
+
+from django.db import IntegrityError, transaction
 
 from django.test import Client, RequestFactory, TestCase, override_settings
 from django.urls import reverse
@@ -15,7 +17,7 @@ from proxycache.helper import (
     replace_media_urls,
     replace_media_urls_for_posts,
 )
-from proxycache.models import InstaToken, TiktokToken
+from proxycache.models import InstaToken, MirroredReel, TiktokToken
 
 # Create your tests here.
 
@@ -1726,3 +1728,407 @@ class AnalyticsLazyImportTest(TestCase):
             cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         )
         self.assertEqual(result.stdout.strip().splitlines()[-1], "heavy=")
+
+
+class MirroredReelTest(TestCase):
+    def test_mirrored_reel_unique_per_account(self):
+        MirroredReel.objects.create(
+            account="volksverpetzer", post_id="1", path="reels/volksverpetzer/1.mp4"
+        )
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            MirroredReel.objects.create(account="volksverpetzer", post_id="1", path="x")
+        MirroredReel.objects.create(
+            account="pruefpunkt", post_id="1", path="reels/pruefpunkt/1.mp4"
+        )
+        self.assertEqual(MirroredReel.objects.count(), 2)
+
+
+VIDEO_ENV = {
+    "BUNNY_VIDEO_STORAGE_ZONE": "vvp-video",
+    "BUNNY_VIDEO_STORAGE_HOST": "storage.bunnycdn.com",
+    "BUNNY_VIDEO_STORAGE_KEY": "test-key",  # nosec B105
+    "BUNNY_VIDEO_PUBLIC_URL": "https://vvp-video.b-cdn.net",
+}
+
+
+class VideoStorageTest(TestCase):
+    def test_configured_false_when_any_env_missing(self):
+        from proxycache.services import video_storage
+
+        for missing in VIDEO_ENV:
+            env = {**VIDEO_ENV, missing: " "}
+            with patch.dict(os.environ, env):
+                self.assertFalse(video_storage.video_storage_configured(), missing)
+
+    def test_configured_true_when_all_set(self):
+        from proxycache.services import video_storage
+
+        with patch.dict(os.environ, VIDEO_ENV):
+            self.assertTrue(video_storage.video_storage_configured())
+
+    def test_status_log_says_on_when_all_set(self):
+        from proxycache.services import video_storage
+
+        with patch.dict(os.environ, VIDEO_ENV):
+            with self.assertLogs("proxycache.services.video_storage", "INFO") as logs:
+                video_storage.log_video_storage_status()
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("Reel copying is on", logs.output[0])
+        self.assertNotIn(VIDEO_ENV["BUNNY_VIDEO_STORAGE_KEY"], logs.output[0])
+
+    def test_status_log_names_missing_vars_without_values(self):
+        from proxycache.services import video_storage
+
+        env = {
+            **VIDEO_ENV,
+            "BUNNY_VIDEO_STORAGE_HOST": " ",
+            "BUNNY_VIDEO_PUBLIC_URL": "",
+        }
+        with patch.dict(os.environ, env):
+            with self.assertLogs("proxycache.services.video_storage", "INFO") as logs:
+                video_storage.log_video_storage_status()
+        self.assertEqual(len(logs.output), 1)
+        line = logs.output[0]
+        self.assertIn("Reel copying is off", line)
+        self.assertIn("BUNNY_VIDEO_STORAGE_HOST", line)
+        self.assertIn("BUNNY_VIDEO_PUBLIC_URL", line)
+        self.assertNotIn("BUNNY_VIDEO_STORAGE_ZONE", line)
+        self.assertNotIn(VIDEO_ENV["BUNNY_VIDEO_STORAGE_KEY"], line)
+
+    def test_app_ready_logs_status(self):
+        from django.apps import apps
+
+        with patch(
+            "proxycache.services.video_storage.log_video_storage_status"
+        ) as log_status:
+            apps.get_app_config("proxycache").ready()
+        log_status.assert_called_once_with()
+
+    def test_reel_path_and_url(self):
+        from proxycache.services import video_storage
+
+        path = video_storage.reel_path("pruefpunkt", "179")
+        self.assertEqual(path, "reels/pruefpunkt/179.mp4")
+        with patch.dict(os.environ, VIDEO_ENV):
+            self.assertEqual(
+                video_storage.reel_public_url(path),
+                "https://vvp-video.b-cdn.net/reels/pruefpunkt/179.mp4",
+            )
+
+    @patch("proxycache.services.video_storage.requests")
+    def test_upload_streams_to_bunny(self, mock_requests):
+        from proxycache.services import video_storage
+
+        mock_requests.RequestException = requests.RequestException
+        source = mock_requests.get.return_value.__enter__.return_value
+        source.iter_content.return_value = iter([b"a", b"b"])
+        mock_requests.put.return_value.status_code = 201
+        with patch.dict(os.environ, VIDEO_ENV):
+            ok = video_storage.upload_reel(
+                "https://scontent.cdninstagram.com/v.mp4?oe=1",
+                "reels/pruefpunkt/179.mp4",
+            )
+        self.assertTrue(ok)
+        self.assertTrue(mock_requests.get.call_args.kwargs["stream"])
+        put = mock_requests.put.call_args
+        self.assertEqual(
+            put.args[0],
+            "https://storage.bunnycdn.com/vvp-video/reels/pruefpunkt/179.mp4",
+        )
+        self.assertEqual(put.kwargs["headers"]["AccessKey"], "test-key")
+        self.assertNotIsInstance(put.kwargs["data"], bytes)
+
+    @patch("proxycache.services.video_storage.requests")
+    def test_upload_returns_false_on_source_error(self, mock_requests):
+        from proxycache.services import video_storage
+
+        mock_requests.RequestException = requests.RequestException
+        mock_requests.get.side_effect = requests.ConnectionError("boom")
+        with patch.dict(os.environ, VIDEO_ENV):
+            self.assertFalse(video_storage.upload_reel("https://x/v.mp4", "p.mp4"))
+        mock_requests.put.assert_not_called()
+
+    @patch("proxycache.services.video_storage.requests")
+    def test_upload_returns_false_on_bunny_5xx(self, mock_requests):
+        from proxycache.services import video_storage
+
+        mock_requests.RequestException = requests.RequestException
+        source = mock_requests.get.return_value.__enter__.return_value
+        source.iter_content.return_value = iter([b"a"])
+        mock_requests.put.return_value.status_code = 503
+        with patch.dict(os.environ, VIDEO_ENV):
+            self.assertFalse(video_storage.upload_reel("https://x/v.mp4", "p.mp4"))
+
+
+def _reel(post_id: str, media_type: str = "VIDEO") -> dict:
+    return {
+        "id": post_id,
+        "media_type": media_type,
+        "media_url": f"https://scontent.cdninstagram.com/{post_id}.mp4?oe=1",
+        "thumbnail_url": f"https://scontent.cdninstagram.com/{post_id}.jpg",
+    }
+
+
+@patch("proxycache.services.insta_feed.video_storage_configured", return_value=True)
+@patch("proxycache.services.insta_feed.upload_reel")
+@patch.dict(os.environ, VIDEO_ENV)
+class AttachReelVideoUrlsTest(TestCase):
+    def setUp(self):
+        # instaFeed/instaById cache responses in both layers (cache_response).
+        from django.core.cache import caches
+
+        caches["default"].clear()
+        caches["persistent"].clear()
+
+    def _attach(self, posts):
+        from proxycache.services.insta_feed import attach_reel_video_urls
+
+        return attach_reel_video_urls(posts, "volksverpetzer")
+
+    def test_attach_skips_when_not_configured(self, mock_upload, mock_configured):
+        mock_configured.return_value = False
+        posts = self._attach([_reel("10")])
+        self.assertNotIn("video_url", posts[0])
+        mock_upload.assert_not_called()
+
+    def test_attach_uses_existing_record(self, mock_upload, _configured):
+        MirroredReel.objects.create(
+            account="volksverpetzer", post_id="10", path="reels/volksverpetzer/10.mp4"
+        )
+        posts = self._attach([_reel("10")])
+        self.assertEqual(
+            posts[0]["video_url"],
+            "https://vvp-video.b-cdn.net/reels/volksverpetzer/10.mp4",
+        )
+        mock_upload.assert_not_called()
+
+    def test_attach_uploads_new_reel_and_records_it(self, mock_upload, _configured):
+        mock_upload.return_value = True
+        posts = self._attach([_reel("11")])
+        mock_upload.assert_called_once_with(
+            "https://scontent.cdninstagram.com/11.mp4?oe=1",
+            "reels/volksverpetzer/11.mp4",
+            deadline=ANY,
+        )
+        self.assertTrue(
+            MirroredReel.objects.filter(account="volksverpetzer", post_id="11").exists()
+        )
+        self.assertEqual(
+            posts[0]["video_url"],
+            "https://vvp-video.b-cdn.net/reels/volksverpetzer/11.mp4",
+        )
+
+    def test_attach_failed_upload_leaves_no_url(self, mock_upload, _configured):
+        mock_upload.return_value = False
+        posts = self._attach([_reel("12")])
+        self.assertNotIn("video_url", posts[0])
+        self.assertFalse(MirroredReel.objects.exists())
+
+    def test_attach_caps_uploads_per_request(self, mock_upload, _configured):
+        mock_upload.return_value = True
+        posts = self._attach([_reel(str(i)) for i in range(5)])
+        self.assertEqual(mock_upload.call_count, 3)
+        self.assertEqual(sum("video_url" in p for p in posts), 3)
+
+    def test_attach_ignores_images(self, mock_upload, _configured):
+        posts = self._attach([_reel("1", "IMAGE"), _reel("2", "CAROUSEL_ALBUM")])
+        mock_upload.assert_not_called()
+        self.assertFalse(any("video_url" in p for p in posts))
+
+    @patch("proxycache.services.insta_feed.refreshInstaToken")
+    @patch("proxycache.services.insta_feed.requests.get")
+    def test_insta_feed_adds_video_url_before_proxying(
+        self, mock_get, mock_refresh, mock_upload, _configured
+    ):
+        mock_upload.return_value = True
+        mock_get.return_value.json.return_value = {"data": [_reel("13")]}
+        mock_refresh.return_value = ("dummy_token", 3600)  # nosec
+        InstaToken.objects.create(token="dummy_token", expires_in=3600)  # nosec
+        response = Client().get("/proxy/instaFeed")
+        self.assertEqual(response.status_code, 200)
+        post = response.json()["data"][0]
+        self.assertEqual(
+            post["video_url"],
+            "https://vvp-video.b-cdn.net/reels/volksverpetzer/13.mp4",
+        )
+        self.assertIn("/proxy/media_url", post["media_url"])
+        self.assertEqual(
+            mock_upload.call_args.args[0],
+            "https://scontent.cdninstagram.com/13.mp4?oe=1",
+        )
+
+    @patch("proxycache.services.insta_feed.refreshInstaToken")
+    @patch("proxycache.services.insta_feed.requests.get")
+    def test_insta_by_id_adds_video_url(
+        self, mock_get, mock_refresh, mock_upload, _configured
+    ):
+        MirroredReel.objects.create(
+            account="volksverpetzer", post_id="14", path="reels/volksverpetzer/14.mp4"
+        )
+        mock_get.return_value.json.return_value = _reel("14")
+        mock_refresh.return_value = ("dummy_token", 3600)  # nosec
+        InstaToken.objects.create(token="dummy_token", expires_in=3600)  # nosec
+        response = Client().get("/proxy/instaById/14")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json()["video_url"],
+            "https://vvp-video.b-cdn.net/reels/volksverpetzer/14.mp4",
+        )
+
+
+class ReelUploadLimitsTest(TestCase):
+    def _prepared(self, body):
+        return requests.Request(
+            "PUT", "https://storage.bunnycdn.com/z/p.mp4", data=body
+        ).prepare()
+
+    def test_upload_body_with_known_length_is_not_chunked(self):
+        from proxycache.services.video_storage import _upload_body
+
+        source = MagicMock()
+        source.headers = {"Content-Length": "4"}
+        source.iter_content.return_value = iter([b"ab", b"cd"])
+        prepared = self._prepared(_upload_body(source, deadline=None))
+        self.assertEqual(prepared.headers.get("Content-Length"), "4")
+        self.assertNotIn("Transfer-Encoding", prepared.headers)
+        self.assertEqual(b"".join(prepared.body), b"abcd")
+
+    def test_upload_body_without_length_is_chunked(self):
+        from proxycache.services.video_storage import _upload_body
+
+        source = MagicMock()
+        source.headers = {}
+        source.iter_content.return_value = iter([b"ab"])
+        prepared = self._prepared(_upload_body(source, deadline=None))
+        self.assertEqual(prepared.headers.get("Transfer-Encoding"), "chunked")
+        self.assertNotIn("Content-Length", prepared.headers)
+
+    @patch("proxycache.services.video_storage.time.monotonic")
+    @patch("proxycache.services.video_storage.requests.put")
+    @patch("proxycache.services.video_storage.requests.get")
+    def test_upload_aborts_past_deadline(self, mock_get, mock_put, mock_monotonic):
+        from proxycache.services import video_storage
+
+        source = mock_get.return_value.__enter__.return_value
+        source.headers = {}
+        source.iter_content.return_value = iter([b"a", b"b", b"c"])
+        mock_monotonic.side_effect = [10, 99, 99]
+
+        def consume(*_args, **kwargs):
+            list(kwargs["data"])
+            return MagicMock(status_code=201)
+
+        mock_put.side_effect = consume
+        with patch.dict(os.environ, VIDEO_ENV):
+            ok = video_storage.upload_reel("https://x/v.mp4", "p.mp4", deadline=50)
+        self.assertFalse(ok)
+
+    @patch("proxycache.services.video_storage.requests.put")
+    @patch("proxycache.services.video_storage.requests.get")
+    def test_download_timeouts_are_capped_by_deadline(self, mock_get, mock_put):
+        """Before the headers arrive no watchdog runs yet, so the GET's own
+        timeouts must not outlast the deadline."""
+        from proxycache.services import video_storage
+
+        source = mock_get.return_value.__enter__.return_value
+        source.headers = {}
+        source.iter_content.return_value = iter([b"a"])
+        mock_put.return_value = MagicMock(status_code=201)
+        with patch.dict(os.environ, VIDEO_ENV):
+            video_storage.upload_reel(
+                "https://x/v.mp4", "p.mp4", deadline=time.monotonic() + 3
+            )
+        connect, read = mock_get.call_args.kwargs["timeout"]
+        self.assertLessEqual(connect, 3)
+        self.assertLessEqual(read, 3)
+        self.assertGreater(read, 2)
+
+    @patch("proxycache.services.video_storage.requests.put")
+    @patch("proxycache.services.video_storage.requests.get")
+    def test_no_download_once_deadline_passed(self, mock_get, mock_put):
+        from proxycache.services import video_storage
+
+        with patch.dict(os.environ, VIDEO_ENV):
+            with self.assertLogs("proxycache.services.video_storage", "WARNING"):
+                ok = video_storage.upload_reel(
+                    "https://x/v.mp4", "p.mp4", deadline=time.monotonic() - 1
+                )
+        self.assertFalse(ok)
+        mock_get.assert_not_called()
+        mock_put.assert_not_called()
+
+    @patch("proxycache.services.video_storage.requests.put")
+    @patch("proxycache.services.video_storage.requests.get")
+    def test_upload_gives_up_at_deadline_when_download_stalls(self, mock_get, mock_put):
+        """A read that blocks (Meta stops sending mid-download) must not
+        outlast the deadline by the 30 s read timeout."""
+        import threading
+
+        from proxycache.services import video_storage
+
+        closed = threading.Event()
+
+        class Raw:
+            def shutdown(self):
+                closed.set()
+
+        class StallingSource:
+            # Like a real socket on Linux: only shutting the socket down
+            # wakes the blocked read, close() alone does not.
+            headers = {}
+            raw = Raw()
+
+            def raise_for_status(self):
+                pass
+
+            def iter_content(self, _size):
+                yield b"a"
+                if not closed.wait(timeout=10):
+                    raise AssertionError("read was never interrupted")
+                raise requests.exceptions.ChunkedEncodingError("connection closed")
+
+            def close(self):
+                pass
+
+        mock_get.return_value.__enter__.return_value = StallingSource()
+
+        def consume(*_args, **kwargs):
+            list(kwargs["data"])
+            return MagicMock(status_code=201)
+
+        mock_put.side_effect = consume
+        started = time.monotonic()
+        with patch.dict(os.environ, VIDEO_ENV):
+            with self.assertLogs("proxycache.services.video_storage", "WARNING"):
+                ok = video_storage.upload_reel(
+                    "https://x/v.mp4", "p.mp4", deadline=started + 0.3
+                )
+        self.assertFalse(ok)
+        self.assertTrue(closed.is_set())
+        self.assertLess(time.monotonic() - started, 3)
+
+    @patch("proxycache.services.insta_feed.video_storage_configured", return_value=True)
+    @patch("proxycache.services.insta_feed.upload_reel")
+    @patch("proxycache.services.insta_feed.time.monotonic")
+    @patch.dict(os.environ, VIDEO_ENV)
+    def test_attach_starts_no_upload_after_time_budget(
+        self, mock_monotonic, mock_upload, _configured
+    ):
+        from proxycache.services.insta_feed import (
+            REEL_BUILD_DEADLINE_SECONDS,
+            REEL_UPLOAD_TIME_BUDGET_SECONDS,
+            attach_reel_video_urls,
+        )
+
+        mock_upload.return_value = True
+        # Start, check before 1st upload, check before 2nd upload (too late).
+        # The deadline handed to the upload is start + the hard limit.
+        mock_monotonic.side_effect = [0, 0, REEL_UPLOAD_TIME_BUDGET_SECONDS + 1]
+        posts = attach_reel_video_urls([_reel("1"), _reel("2")], "volksverpetzer")
+        self.assertEqual(mock_upload.call_count, 1)
+        self.assertEqual(
+            mock_upload.call_args.kwargs["deadline"],
+            REEL_BUILD_DEADLINE_SECONDS,
+        )
+        self.assertIn("video_url", posts[0])
+        self.assertNotIn("video_url", posts[1])
