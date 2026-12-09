@@ -2034,22 +2034,27 @@ class ReelUploadLimitsTest(TestCase):
 
         closed = threading.Event()
 
+        class Raw:
+            def shutdown(self):
+                closed.set()
+
         class StallingSource:
+            # Like a real socket on Linux: only shutting the socket down
+            # wakes the blocked read, close() alone does not.
             headers = {}
+            raw = Raw()
 
             def raise_for_status(self):
                 pass
 
             def iter_content(self, _size):
                 yield b"a"
-                # Blocks like a stalled socket read until the response is
-                # closed, then fails the way a closed connection does.
                 if not closed.wait(timeout=10):
                     raise AssertionError("read was never interrupted")
                 raise requests.exceptions.ChunkedEncodingError("connection closed")
 
             def close(self):
-                closed.set()
+                pass
 
         mock_get.return_value.__enter__.return_value = StallingSource()
 
