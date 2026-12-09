@@ -26,3 +26,24 @@ class InstaToken(models.Model):
 
     def __str__(self) -> str:
         return f"InstaToken ({self.account})"
+
+
+class MirroredReel(models.Model):
+    """An Instagram Reel whose video was copied to the Bunny video storage
+    zone, so the feed can hand out a stable Bunny link instead of Meta's
+    expiring one."""
+
+    account = models.CharField(max_length=100)
+    post_id = models.CharField(max_length=100)
+    path = models.CharField(max_length=255)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["account", "post_id"], name="unique_mirrored_reel"
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"MirroredReel ({self.account}/{self.post_id})"

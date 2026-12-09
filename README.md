@@ -61,6 +61,10 @@ Copy `.env.sample` to `.env` and fill in the values.
 | `INSTAGRAM_ACCESS_TOKEN` | Instagram Graph API token (volksverpetzer account) |
 | `INSTAGRAM_ACCESS_TOKEN_PRUEFPUNKT` | Instagram Graph API token (pruefpunkt account) |
 | `INSTAGRAM_ACCESS_TOKEN_MIMIKAMA` | Instagram Graph API token (mimikama_org account) |
+| `BUNNY_VIDEO_STORAGE_ZONE` | Bunny storage zone Reel videos are copied to (`vvp-video`; optional, unset = Reels are not shown) |
+| `BUNNY_VIDEO_STORAGE_HOST` | Storage API host of that zone's region (e.g. `storage.bunnycdn.com`) |
+| `BUNNY_VIDEO_STORAGE_KEY` | Storage zone password (FTP & API access) |
+| `BUNNY_VIDEO_PUBLIC_URL` | Public pull zone URL serving that zone (e.g. `https://vvp-video.b-cdn.net`) |
 | `BSKY_HANDLE` | Bluesky handle for feed fetching (volksverpetzer) |
 | `BSKY_PWD` | Bluesky password for feed fetching (volksverpetzer) |
 | `BSKY_HANDLE_PRUEFPUNKT` | Bluesky handle for feed fetching (pruefpunkt, optional) |
