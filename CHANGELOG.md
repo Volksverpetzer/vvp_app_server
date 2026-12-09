@@ -5,6 +5,7 @@
 
 * **Instagram Reels via Bunny** — `/proxy/instaFeed` and `/proxy/instaById` now give each Reel (`VIDEO` post) a `video_url` on our own Bunny video zone, so the app plays Reels without loading anything from Meta. The server copies each Reel's MP4 into the Bunny storage zone once (streamed, at most 3 new Reels per feed build, within a time budget) and records it in the new `MirroredReel` model; a Reel that isn't copied yet gets no `video_url`. Copying is off unless all four `BUNNY_VIDEO_*` variables are set, so the Mimikama server is unchanged ([#131](https://github.com/Volksverpetzer/vvp_app_server/pull/131))
   * ⚠️ **Deploy:** runs migration `proxycache.0003_mirroredreel`, and needs `BUNNY_VIDEO_STORAGE_ZONE`, `BUNNY_VIDEO_STORAGE_HOST`, `BUNNY_VIDEO_PUBLIC_URL` and the secret `BUNNY_VIDEO_STORAGE_KEY` on the Volksverpetzer container.
+* **Startup log for Reel copying** — each process start logs `Reel copying is on`, or `Reel copying is off: … not set` naming the missing or empty `BUNNY_VIDEO_*` variables (names only, never values) ([#132](https://github.com/Volksverpetzer/vvp_app_server/pull/132))
 
 
 ### Chores
