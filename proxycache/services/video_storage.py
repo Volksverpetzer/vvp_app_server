@@ -7,6 +7,7 @@ be tens of MB, more than a serverless container should hold in memory.
 
 import logging
 import os
+import time
 import urllib.parse
 
 import requests
@@ -45,10 +46,44 @@ def reel_public_url(path: str) -> str:
     return f"{_env('BUNNY_VIDEO_PUBLIC_URL').rstrip('/')}/{path}"
 
 
-def upload_reel(source_url: str, path: str) -> bool:
+class _SizedBody:
+    """An iterable upload body with a known length, so requests sends one
+    plain Content-Length upload instead of a chunked one."""
+
+    def __init__(self, chunks, length: int):
+        self._chunks = chunks
+        self._length = length
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __iter__(self):
+        return iter(self._chunks)
+
+
+def _upload_body(source, deadline: float | None):
+    """The download as an upload body. Past the deadline (time.monotonic())
+    the next chunk raises Timeout: the read timeouts are per read, so a
+    slowly trickling download would otherwise have no end. With Meta's
+    Content-Length the body has a length (and Bunny can tell a short one);
+    without it, requests sends it chunked."""
+
+    def chunks():
+        for chunk in source.iter_content(CHUNK_SIZE):
+            if deadline is not None and time.monotonic() > deadline:
+                raise requests.exceptions.Timeout("Reel upload deadline passed")
+            yield chunk
+
+    length = source.headers.get("Content-Length")
+    if isinstance(length, str) and length.isdigit():
+        return _SizedBody(chunks(), int(length))
+    return chunks()
+
+
+def upload_reel(source_url: str, path: str, deadline: float | None = None) -> bool:
     """Stream the video at source_url (Meta's signed link) into the storage
-    zone at path. Returns True only if both the download and the upload
-    succeeded."""
+    zone at path, giving up once time.monotonic() passes deadline. Returns
+    True only if both the download and the upload succeeded."""
     upload_url = (
         f"https://{_env('BUNNY_VIDEO_STORAGE_HOST')}/"
         f"{_env('BUNNY_VIDEO_STORAGE_ZONE')}/{path}"
@@ -56,20 +91,14 @@ def upload_reel(source_url: str, path: str) -> bool:
     try:
         with requests.get(source_url, stream=True, timeout=(5, 30)) as source:
             source.raise_for_status()
-            headers = {
-                "AccessKey": _env("BUNNY_VIDEO_STORAGE_KEY"),
-                "Content-Type": "video/mp4",
-            }
-            # With the length known, requests sends a plain upload instead of
-            # a chunked one, and Bunny can reject a body that comes up short.
-            length = source.headers.get("Content-Length")
-            if isinstance(length, str) and length.isdigit():
-                headers["Content-Length"] = length
             response = requests.put(
                 upload_url,
-                data=source.iter_content(CHUNK_SIZE),
-                headers=headers,
-                timeout=(5, 120),
+                data=_upload_body(source, deadline),
+                headers={
+                    "AccessKey": _env("BUNNY_VIDEO_STORAGE_KEY"),
+                    "Content-Type": "video/mp4",
+                },
+                timeout=(5, 30),
             )
     except requests.RequestException as error:
         # Don't log the signed source URL or the access key.

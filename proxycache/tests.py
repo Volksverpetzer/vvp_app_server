@@ -1,7 +1,7 @@
 import os
 import time
 import urllib.parse
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import requests
 
@@ -1868,6 +1868,7 @@ class AttachReelVideoUrlsTest(TestCase):
         mock_upload.assert_called_once_with(
             "https://scontent.cdninstagram.com/11.mp4?oe=1",
             "reels/volksverpetzer/11.mp4",
+            deadline=ANY,
         )
         self.assertTrue(
             MirroredReel.objects.filter(account="volksverpetzer", post_id="11").exists()
@@ -1936,19 +1937,51 @@ class AttachReelVideoUrlsTest(TestCase):
 
 
 class ReelUploadLimitsTest(TestCase):
-    @patch("proxycache.services.video_storage.requests")
-    def test_upload_forwards_source_content_length(self, mock_requests):
+    def _prepared(self, body):
+        return requests.Request(
+            "PUT", "https://storage.bunnycdn.com/z/p.mp4", data=body
+        ).prepare()
+
+    def test_upload_body_with_known_length_is_not_chunked(self):
+        from proxycache.services.video_storage import _upload_body
+
+        source = MagicMock()
+        source.headers = {"Content-Length": "4"}
+        source.iter_content.return_value = iter([b"ab", b"cd"])
+        prepared = self._prepared(_upload_body(source, deadline=None))
+        self.assertEqual(prepared.headers.get("Content-Length"), "4")
+        self.assertNotIn("Transfer-Encoding", prepared.headers)
+        self.assertEqual(b"".join(prepared.body), b"abcd")
+
+    def test_upload_body_without_length_is_chunked(self):
+        from proxycache.services.video_storage import _upload_body
+
+        source = MagicMock()
+        source.headers = {}
+        source.iter_content.return_value = iter([b"ab"])
+        prepared = self._prepared(_upload_body(source, deadline=None))
+        self.assertEqual(prepared.headers.get("Transfer-Encoding"), "chunked")
+        self.assertNotIn("Content-Length", prepared.headers)
+
+    @patch("proxycache.services.video_storage.time.monotonic")
+    @patch("proxycache.services.video_storage.requests.put")
+    @patch("proxycache.services.video_storage.requests.get")
+    def test_upload_aborts_past_deadline(self, mock_get, mock_put, mock_monotonic):
         from proxycache.services import video_storage
 
-        mock_requests.RequestException = requests.RequestException
-        source = mock_requests.get.return_value.__enter__.return_value
-        source.headers = {"Content-Length": "1234"}
-        source.iter_content.return_value = iter([b"a"])
-        mock_requests.put.return_value.status_code = 201
+        source = mock_get.return_value.__enter__.return_value
+        source.headers = {}
+        source.iter_content.return_value = iter([b"a", b"b", b"c"])
+        mock_monotonic.side_effect = [10, 99, 99]
+
+        def consume(*_args, **kwargs):
+            list(kwargs["data"])
+            return MagicMock(status_code=201)
+
+        mock_put.side_effect = consume
         with patch.dict(os.environ, VIDEO_ENV):
-            video_storage.upload_reel("https://x/v.mp4", "p.mp4")
-        headers = mock_requests.put.call_args.kwargs["headers"]
-        self.assertEqual(headers["Content-Length"], "1234")
+            ok = video_storage.upload_reel("https://x/v.mp4", "p.mp4", deadline=50)
+        self.assertFalse(ok)
 
     @patch("proxycache.services.insta_feed.video_storage_configured", return_value=True)
     @patch("proxycache.services.insta_feed.upload_reel")
@@ -1958,14 +1991,20 @@ class ReelUploadLimitsTest(TestCase):
         self, mock_monotonic, mock_upload, _configured
     ):
         from proxycache.services.insta_feed import (
+            REEL_BUILD_DEADLINE_SECONDS,
             REEL_UPLOAD_TIME_BUDGET_SECONDS,
             attach_reel_video_urls,
         )
 
         mock_upload.return_value = True
         # Start, check before 1st upload, check before 2nd upload (too late).
+        # The deadline handed to the upload is start + the hard limit.
         mock_monotonic.side_effect = [0, 0, REEL_UPLOAD_TIME_BUDGET_SECONDS + 1]
         posts = attach_reel_video_urls([_reel("1"), _reel("2")], "volksverpetzer")
         self.assertEqual(mock_upload.call_count, 1)
+        self.assertEqual(
+            mock_upload.call_args.kwargs["deadline"],
+            REEL_BUILD_DEADLINE_SECONDS,
+        )
         self.assertIn("video_url", posts[0])
         self.assertNotIn("video_url", posts[1])

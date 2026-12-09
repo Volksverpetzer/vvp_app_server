@@ -86,7 +86,9 @@ if not getattr(admin.site.get_urls, "_vvp_patched", False):
 
 @admin.register(MirroredReel)
 class MirroredReelAdmin(admin.ModelAdmin):
-    """Reels copied to the Bunny video storage zone (read-only)."""
+    """Reels copied to the Bunny video storage zone. Not editable; deleting
+    a record makes the next feed build copy that Reel again (e.g. to replace
+    a broken file)."""
 
     list_display = ("account", "post_id", "created_at")
     list_filter = ("account",)

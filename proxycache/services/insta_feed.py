@@ -26,6 +26,9 @@ MAX_REEL_UPLOADS_PER_REQUEST = 3
 # The read timeouts are per read, so a slowly trickling download has no end;
 # start no further upload once a feed build has spent this long on them.
 REEL_UPLOAD_TIME_BUDGET_SECONDS = 20
+# Hard limit: an upload still running this long after the build started is
+# aborted (the app gives up on the feed request after 60 s).
+REEL_BUILD_DEADLINE_SECONDS = 45
 
 # Supported Instagram accounts and the env var holding their initial token
 # (env var names, not secrets: hence the bandit B105 suppressions).
@@ -81,7 +84,9 @@ def attach_reel_video_urls(posts: list, account: str) -> list:
                 continue
             uploads += 1
             path = reel_path(account, post_id)
-            if not upload_reel(media_url, path):
+            if not upload_reel(
+                media_url, path, deadline=started + REEL_BUILD_DEADLINE_SECONDS
+            ):
                 continue
             try:
                 MirroredReel.objects.create(account=account, post_id=post_id, path=path)
