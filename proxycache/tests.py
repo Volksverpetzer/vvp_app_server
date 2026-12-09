@@ -1766,6 +1766,44 @@ class VideoStorageTest(TestCase):
         with patch.dict(os.environ, VIDEO_ENV):
             self.assertTrue(video_storage.video_storage_configured())
 
+    def test_status_log_says_on_when_all_set(self):
+        from proxycache.services import video_storage
+
+        with patch.dict(os.environ, VIDEO_ENV):
+            with self.assertLogs("proxycache.services.video_storage", "INFO") as logs:
+                video_storage.log_video_storage_status()
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("Reel copying is on", logs.output[0])
+        self.assertNotIn(VIDEO_ENV["BUNNY_VIDEO_STORAGE_KEY"], logs.output[0])
+
+    def test_status_log_names_missing_vars_without_values(self):
+        from proxycache.services import video_storage
+
+        env = {
+            **VIDEO_ENV,
+            "BUNNY_VIDEO_STORAGE_HOST": " ",
+            "BUNNY_VIDEO_PUBLIC_URL": "",
+        }
+        with patch.dict(os.environ, env):
+            with self.assertLogs("proxycache.services.video_storage", "INFO") as logs:
+                video_storage.log_video_storage_status()
+        self.assertEqual(len(logs.output), 1)
+        line = logs.output[0]
+        self.assertIn("Reel copying is off", line)
+        self.assertIn("BUNNY_VIDEO_STORAGE_HOST", line)
+        self.assertIn("BUNNY_VIDEO_PUBLIC_URL", line)
+        self.assertNotIn("BUNNY_VIDEO_STORAGE_ZONE", line)
+        self.assertNotIn(VIDEO_ENV["BUNNY_VIDEO_STORAGE_KEY"], line)
+
+    def test_app_ready_logs_status(self):
+        from django.apps import apps
+
+        with patch(
+            "proxycache.services.video_storage.log_video_storage_status"
+        ) as log_status:
+            apps.get_app_config("proxycache").ready()
+        log_status.assert_called_once_with()
+
     def test_reel_path_and_url(self):
         from proxycache.services import video_storage
 

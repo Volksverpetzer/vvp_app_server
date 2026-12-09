@@ -34,6 +34,18 @@ def video_storage_configured() -> bool:
     return all(_env(name) for name in _ENV_VARS)
 
 
+def log_video_storage_status() -> None:
+    """Log at startup whether Reels are copied, naming any missing setting
+    (names only, never values). Without it a missing variable is silent:
+    Reels just never get a video_url."""
+    missing = [name for name in _ENV_VARS if not _env(name)]
+    if missing:
+        # INFO, not WARNING: off is the intended state on the Mimikama server.
+        logger.info("Reel copying is off: %s not set", ", ".join(missing))
+    else:
+        logger.info("Reel copying is on")
+
+
 def reel_path(account: str, post_id: str) -> str:
     """Storage path of a Reel's video, e.g. reels/pruefpunkt/179.mp4."""
     q_account = urllib.parse.quote(account, safe="")
