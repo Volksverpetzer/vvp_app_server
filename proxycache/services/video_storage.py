@@ -7,6 +7,7 @@ be tens of MB, more than a serverless container should hold in memory.
 
 import logging
 import os
+import threading
 import time
 import urllib.parse
 
@@ -92,6 +93,16 @@ def _upload_body(source, deadline: float | None):
     return chunks()
 
 
+def _cut_off(source) -> None:
+    """Abort a download from another thread. close() alone doesn't wake a
+    read blocked on the socket (on Linux), so shut the socket down first."""
+    try:
+        source.raw.shutdown()
+    except (AttributeError, RuntimeError, ValueError, OSError):
+        pass  # no live socket (already done or released): close() suffices
+    source.close()
+
+
 def upload_reel(source_url: str, path: str, deadline: float | None = None) -> bool:
     """Stream the video at source_url (Meta's signed link) into the storage
     zone at path, giving up once time.monotonic() passes deadline. Returns
@@ -100,18 +111,41 @@ def upload_reel(source_url: str, path: str, deadline: float | None = None) -> bo
         f"https://{_env('BUNNY_VIDEO_STORAGE_HOST')}/"
         f"{_env('BUNNY_VIDEO_STORAGE_ZONE')}/{path}"
     )
+    download_timeout = (5.0, 30.0)
+    if deadline is not None:
+        # Until the headers arrive no watchdog runs, so the GET's own
+        # timeouts must end by the deadline too.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logger.warning("Reel upload to %s skipped: deadline passed", path)
+            return False
+        download_timeout = (min(5.0, remaining), min(30.0, remaining))
     try:
-        with requests.get(source_url, stream=True, timeout=(5, 30)) as source:
+        with requests.get(source_url, stream=True, timeout=download_timeout) as source:
             source.raise_for_status()
-            response = requests.put(
-                upload_url,
-                data=_upload_body(source, deadline),
-                headers={
-                    "AccessKey": _env("BUNNY_VIDEO_STORAGE_KEY"),
-                    "Content-Type": "video/mp4",
-                },
-                timeout=(5, 30),
-            )
+            # The deadline is only checked between chunks, and one stalled
+            # read may block for the full 30 s read timeout. Cutting off the
+            # download at the deadline ends such a read at once.
+            watchdog = None
+            if deadline is not None:
+                watchdog = threading.Timer(
+                    max(0.0, deadline - time.monotonic()), _cut_off, args=(source,)
+                )
+                watchdog.daemon = True
+                watchdog.start()
+            try:
+                response = requests.put(
+                    upload_url,
+                    data=_upload_body(source, deadline),
+                    headers={
+                        "AccessKey": _env("BUNNY_VIDEO_STORAGE_KEY"),
+                        "Content-Type": "video/mp4",
+                    },
+                    timeout=(5, 30),
+                )
+            finally:
+                if watchdog is not None:
+                    watchdog.cancel()
     except requests.RequestException as error:
         # Don't log the signed source URL or the access key.
         logger.warning("Reel upload to %s failed: %s", path, type(error).__name__)
