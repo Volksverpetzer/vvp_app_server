@@ -2025,6 +2025,40 @@ class ReelUploadLimitsTest(TestCase):
 
     @patch("proxycache.services.video_storage.requests.put")
     @patch("proxycache.services.video_storage.requests.get")
+    def test_download_timeouts_are_capped_by_deadline(self, mock_get, mock_put):
+        """Before the headers arrive no watchdog runs yet, so the GET's own
+        timeouts must not outlast the deadline."""
+        from proxycache.services import video_storage
+
+        source = mock_get.return_value.__enter__.return_value
+        source.headers = {}
+        source.iter_content.return_value = iter([b"a"])
+        mock_put.return_value = MagicMock(status_code=201)
+        with patch.dict(os.environ, VIDEO_ENV):
+            video_storage.upload_reel(
+                "https://x/v.mp4", "p.mp4", deadline=time.monotonic() + 3
+            )
+        connect, read = mock_get.call_args.kwargs["timeout"]
+        self.assertLessEqual(connect, 3)
+        self.assertLessEqual(read, 3)
+        self.assertGreater(read, 2)
+
+    @patch("proxycache.services.video_storage.requests.put")
+    @patch("proxycache.services.video_storage.requests.get")
+    def test_no_download_once_deadline_passed(self, mock_get, mock_put):
+        from proxycache.services import video_storage
+
+        with patch.dict(os.environ, VIDEO_ENV):
+            with self.assertLogs("proxycache.services.video_storage", "WARNING"):
+                ok = video_storage.upload_reel(
+                    "https://x/v.mp4", "p.mp4", deadline=time.monotonic() - 1
+                )
+        self.assertFalse(ok)
+        mock_get.assert_not_called()
+        mock_put.assert_not_called()
+
+    @patch("proxycache.services.video_storage.requests.put")
+    @patch("proxycache.services.video_storage.requests.get")
     def test_upload_gives_up_at_deadline_when_download_stalls(self, mock_get, mock_put):
         """A read that blocks (Meta stops sending mid-download) must not
         outlast the deadline by the 30 s read timeout."""

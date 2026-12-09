@@ -111,8 +111,17 @@ def upload_reel(source_url: str, path: str, deadline: float | None = None) -> bo
         f"https://{_env('BUNNY_VIDEO_STORAGE_HOST')}/"
         f"{_env('BUNNY_VIDEO_STORAGE_ZONE')}/{path}"
     )
+    download_timeout = (5.0, 30.0)
+    if deadline is not None:
+        # Until the headers arrive no watchdog runs, so the GET's own
+        # timeouts must end by the deadline too.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logger.warning("Reel upload to %s skipped: deadline passed", path)
+            return False
+        download_timeout = (min(5.0, remaining), min(30.0, remaining))
     try:
-        with requests.get(source_url, stream=True, timeout=(5, 30)) as source:
+        with requests.get(source_url, stream=True, timeout=download_timeout) as source:
             source.raise_for_status()
             # The deadline is only checked between chunks, and one stalled
             # read may block for the full 30 s read timeout. Cutting off the
