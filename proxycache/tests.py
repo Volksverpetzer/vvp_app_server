@@ -2123,7 +2123,8 @@ class ReelUploadLimitsTest(TestCase):
         source = mock_get.return_value.__enter__.return_value
         source.headers = {}
         source.iter_content.return_value = iter([b"a", b"b", b"c"])
-        mock_monotonic.side_effect = [10, 99, 99]
+        # Before the download, watchdog, upload timeouts, first chunk.
+        mock_monotonic.side_effect = [10, 99, 99, 99]
 
         def consume(*_args, **kwargs):
             list(kwargs["data"])
@@ -2150,6 +2151,26 @@ class ReelUploadLimitsTest(TestCase):
                 "https://x/v.mp4", "p.mp4", deadline=time.monotonic() + 3
             )
         connect, read = mock_get.call_args.kwargs["timeout"]
+        self.assertLessEqual(connect, 3)
+        self.assertLessEqual(read, 3)
+        self.assertGreater(read, 2)
+
+    @patch("proxycache.services.video_storage.requests.put")
+    @patch("proxycache.services.video_storage.requests.get")
+    def test_upload_timeouts_are_capped_by_deadline(self, mock_get, mock_put):
+        """Once the body is sent, only the PUT's read timeout bounds the wait
+        for Bunny's answer: it must not outlast the deadline either."""
+        from proxycache.services import video_storage
+
+        source = mock_get.return_value.__enter__.return_value
+        source.headers = {}
+        source.iter_content.return_value = iter([b"a"])
+        mock_put.return_value = MagicMock(status_code=201)
+        with patch.dict(os.environ, VIDEO_ENV):
+            video_storage.upload_reel(
+                "https://x/v.mp4", "p.mp4", deadline=time.monotonic() + 3
+            )
+        connect, read = mock_put.call_args.kwargs["timeout"]
         self.assertLessEqual(connect, 3)
         self.assertLessEqual(read, 3)
         self.assertGreater(read, 2)

@@ -133,6 +133,13 @@ def upload_reel(source_url: str, path: str, deadline: float | None = None) -> bo
                 )
                 watchdog.daemon = True
                 watchdog.start()
+            upload_timeout = (5.0, 30.0)
+            if deadline is not None:
+                # The deadline stops the body, but once it is sent the wait
+                # for Bunny's answer is only bound by the read timeout: keep
+                # it within the time that is left.
+                remaining = max(0.1, deadline - time.monotonic())
+                upload_timeout = (min(5.0, remaining), min(30.0, remaining))
             try:
                 response = requests.put(
                     upload_url,
@@ -141,7 +148,7 @@ def upload_reel(source_url: str, path: str, deadline: float | None = None) -> bo
                         "AccessKey": _env("BUNNY_VIDEO_STORAGE_KEY"),
                         "Content-Type": "video/mp4",
                     },
-                    timeout=(5, 30),
+                    timeout=upload_timeout,
                 )
             finally:
                 if watchdog is not None:
