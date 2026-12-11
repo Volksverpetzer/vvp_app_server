@@ -2008,7 +2008,7 @@ class AttachReelVideoUrlsTest(TestCase):
         mock_upload.return_value = True
         posts = self._attach([_reel(str(i)) for i in range(4)])
         self.assertEqual(
-            [call.args[1] for call in mock_upload.call_args_list],
+            [upload.args[1] for upload in mock_upload.call_args_list],
             [f"reels/volksverpetzer/{i}.mp4" for i in (1, 2, 3)],
         )
         self.assertNotIn("video_url", posts[0])
