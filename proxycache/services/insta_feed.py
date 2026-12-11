@@ -90,14 +90,15 @@ def attach_reel_video_urls(
     posts: list,
     account: str,
     deadline_seconds: float = REEL_BUILD_DEADLINE_SECONDS,
-    record_failures: bool = True,
+    record_deadline_aborts: bool = True,
 ) -> list:
     """Give every Reel (VIDEO post) a stable video_url on our Bunny video
     zone, copying its video there first if that hasn't happened yet. A Reel
     that isn't copied (upload failed, over the per-request cap, or waiting
     after earlier failures) gets no video_url, and the app leaves it out.
     Uploads still running deadline_seconds after the start are aborted.
-    With record_failures, a failed copy counts towards the backoff. Must run
+    A failed copy counts towards the backoff; one aborted at the deadline
+    only with record_deadline_aborts. Must run
     on Meta's raw media_url, before replace_media_urls_for_posts() rewrites
     it into a proxy link."""
     if not video_storage_configured():
@@ -147,8 +148,9 @@ def attach_reel_video_urls(
                 continue
             uploads += 1
             path = reel_path(account, post_id)
-            if not upload_reel(media_url, path, deadline=started + deadline_seconds):
-                if record_failures:
+            deadline = started + deadline_seconds
+            if not upload_reel(media_url, path, deadline=deadline):
+                if record_deadline_aborts or time.monotonic() < deadline:
                     _record_copy_failure(account, post_id)
                 continue
             try:
@@ -245,13 +247,13 @@ def instaById(request: HttpRequest, id: str) -> JsonResponse | HttpResponse:
     if not isinstance(raw_data, dict):
         return JsonResponse(raw_data, safe=False)
     raw_data.setdefault("id", id)
-    # Copy a new Reel only within a short deadline, and don't count an
-    # aborted copy as a failure: the next feed build has more time.
+    # Copy a new Reel only within a short deadline. A copy aborted at that
+    # deadline is no failure: the next feed build has more time.
     attach_reel_video_urls(
         [raw_data],
         account,
         deadline_seconds=REEL_BY_ID_DEADLINE_SECONDS,
-        record_failures=False,
+        record_deadline_aborts=False,
     )
     raw_data["timestamp"] = time.time()
     return JsonResponse(raw_data)

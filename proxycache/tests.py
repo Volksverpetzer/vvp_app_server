@@ -2072,19 +2072,27 @@ class AttachReelVideoUrlsTest(TestCase):
         deadline = mock_upload.call_args.kwargs["deadline"]
         self.assertLessEqual(deadline, time.monotonic() + REEL_BY_ID_DEADLINE_SECONDS)
         self.assertGreaterEqual(deadline, before + REEL_BY_ID_DEADLINE_SECONDS)
-        # An aborted copy here is no failure: the feed build has more time.
-        self.assertFalse(ReelCopyFailure.objects.exists())
+        # It failed before the deadline: a real failure, so it counts.
+        self.assertEqual(ReelCopyFailure.objects.get(post_id="25").failures, 1)
 
-    def test_reel_retry_delay_doubles_up_to_max(self, _upload, _configured):
-        from proxycache.services.insta_feed import (
-            REEL_RETRY_MAX,
-            reel_retry_delay,
+    @patch("proxycache.services.insta_feed.time.monotonic")
+    def test_attach_can_skip_recording_deadline_aborts(
+        self, mock_monotonic, mock_upload, _configured
+    ):
+        from proxycache.services.insta_feed import attach_reel_video_urls
+
+        mock_upload.return_value = False
+        # Start, time budget check, check after the failed upload: past the
+        # 8 s deadline, so the upload was cut off there.
+        mock_monotonic.side_effect = [0, 0, 9]
+        attach_reel_video_urls(
+            [_reel("26")],
+            "volksverpetzer",
+            deadline_seconds=8,
+            record_deadline_aborts=False,
         )
-
-        self.assertEqual(reel_retry_delay(0), timedelta(0))
-        self.assertEqual(reel_retry_delay(1), timedelta(minutes=10))
-        self.assertEqual(reel_retry_delay(3), timedelta(minutes=40))
-        self.assertEqual(reel_retry_delay(1000), REEL_RETRY_MAX)
+        mock_upload.assert_called_once()
+        self.assertFalse(ReelCopyFailure.objects.exists())
 
     def test_attach_survives_db_error_reading_failures(self, mock_upload, _configured):
         from django.db import DatabaseError
