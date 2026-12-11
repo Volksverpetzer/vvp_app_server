@@ -1,14 +1,16 @@
+import logging
 import os
 import time
 from datetime import timedelta
 
 import requests
-from django.db import IntegrityError
+from django.db import DatabaseError, IntegrityError
+from django.db.models import F
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.utils.timezone import now
 
 from proxycache.helper import replace_media_urls_for_posts
-from proxycache.models import InstaToken, MirroredReel
+from proxycache.models import InstaToken, MirroredReel, ReelCopyFailure
 from proxycache.services.video_storage import (
     reel_path,
     reel_public_url,
@@ -16,6 +18,8 @@ from proxycache.services.video_storage import (
     video_storage_configured,
 )
 from vvp_app_server.cache_utils import cache_response
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_ACCOUNT = "volksverpetzer"
 
@@ -29,6 +33,41 @@ REEL_UPLOAD_TIME_BUDGET_SECONDS = 20
 # Hard limit: an upload still running this long after the build started is
 # aborted (the app gives up on the feed request after 60 s).
 REEL_BUILD_DEADLINE_SECONDS = 45
+# instaById answers a single post (e.g. a deep link): copy a new Reel only if
+# that is quick. A longer copy is left to the next feed build, and the app
+# shows the cover until then.
+REEL_BY_ID_DEADLINE_SECONDS = 8
+# After a failed copy a feed build waits this long before trying that Reel
+# again, doubling with each further failure up to the maximum.
+REEL_RETRY_BASE = timedelta(minutes=10)
+REEL_RETRY_MAX = timedelta(hours=24)
+
+
+def reel_retry_delay(failures: int) -> timedelta:
+    """How long to wait before copying a Reel again after this many failed
+    copies."""
+    if failures <= 0:
+        return timedelta(0)
+    return min(REEL_RETRY_BASE * 2 ** min(failures - 1, 16), REEL_RETRY_MAX)
+
+
+def _record_copy_failure(account: str, post_id: str) -> None:
+    try:
+        updated = ReelCopyFailure.objects.filter(
+            account=account, post_id=post_id
+        ).update(failures=F("failures") + 1, last_failed_at=now())
+        if not updated:
+            ReelCopyFailure.objects.create(
+                account=account, post_id=post_id, failures=1, last_failed_at=now()
+            )
+    except IntegrityError:
+        # A parallel request recorded it first: one failure more or less
+        # changes little.
+        pass
+    except DatabaseError:
+        # Only the backoff is lost; the feed must still be served.
+        logger.exception("Could not record the failed copy of Reel %s", post_id)
+
 
 # Supported Instagram accounts and the env var holding their initial token
 # (env var names, not secrets: hence the bandit B105 suppressions).
@@ -47,12 +86,20 @@ def _resolve_account(request: HttpRequest) -> tuple[str, JsonResponse | None]:
     return account, None
 
 
-def attach_reel_video_urls(posts: list, account: str) -> list:
+def attach_reel_video_urls(
+    posts: list,
+    account: str,
+    deadline_seconds: float = REEL_BUILD_DEADLINE_SECONDS,
+    record_failures: bool = True,
+) -> list:
     """Give every Reel (VIDEO post) a stable video_url on our Bunny video
     zone, copying its video there first if that hasn't happened yet. A Reel
-    that isn't copied (upload failed, or over the per-request cap) gets no
-    video_url, and the app leaves it out. Must run on Meta's raw media_url,
-    before replace_media_urls_for_posts() rewrites it into a proxy link."""
+    that isn't copied (upload failed, over the per-request cap, or waiting
+    after earlier failures) gets no video_url, and the app leaves it out.
+    Uploads still running deadline_seconds after the start are aborted.
+    With record_failures, a failed copy counts towards the backoff. Must run
+    on Meta's raw media_url, before replace_media_urls_for_posts() rewrites
+    it into a proxy link."""
     if not video_storage_configured():
         return posts
     reels = [
@@ -64,11 +111,20 @@ def attach_reel_video_urls(posts: list, account: str) -> list:
     ]
     if not reels:
         return posts
+    post_ids = [str(post["id"]) for post in reels]
     mirrored = dict(
-        MirroredReel.objects.filter(
-            account=account, post_id__in=[str(post["id"]) for post in reels]
-        ).values_list("post_id", "path")
+        MirroredReel.objects.filter(account=account, post_id__in=post_ids).values_list(
+            "post_id", "path"
+        )
     )
+    current = now()
+    waiting = {
+        failure.post_id
+        for failure in ReelCopyFailure.objects.filter(
+            account=account, post_id__in=post_ids
+        )
+        if current < failure.last_failed_at + reel_retry_delay(failure.failures)
+    }
     uploads = 0
     started = time.monotonic()
     for post in reels:
@@ -78,21 +134,32 @@ def attach_reel_video_urls(posts: list, account: str) -> list:
             media_url = post.get("media_url")
             if (
                 not isinstance(media_url, str)
+                or post_id in waiting
                 or uploads >= MAX_REEL_UPLOADS_PER_REQUEST
                 or time.monotonic() - started > REEL_UPLOAD_TIME_BUDGET_SECONDS
             ):
                 continue
             uploads += 1
             path = reel_path(account, post_id)
-            if not upload_reel(
-                media_url, path, deadline=started + REEL_BUILD_DEADLINE_SECONDS
-            ):
+            if not upload_reel(media_url, path, deadline=started + deadline_seconds):
+                if record_failures:
+                    _record_copy_failure(account, post_id)
                 continue
             try:
                 MirroredReel.objects.create(account=account, post_id=post_id, path=path)
             except IntegrityError:
                 # A parallel request copied it at the same time: same path.
                 pass
+            except DatabaseError:
+                # The video is on Bunny, so hand out its link anyway. Without
+                # the record a later build copies it again (same path).
+                logger.exception("Could not record the copy of Reel %s", post_id)
+            try:
+                ReelCopyFailure.objects.filter(
+                    account=account, post_id=post_id
+                ).delete()
+            except DatabaseError:
+                logger.exception("Could not clear the failures of Reel %s", post_id)
         post["video_url"] = reel_public_url(path)
     return posts
 
@@ -172,7 +239,14 @@ def instaById(request: HttpRequest, id: str) -> JsonResponse | HttpResponse:
     if not isinstance(raw_data, dict):
         return JsonResponse(raw_data, safe=False)
     raw_data.setdefault("id", id)
-    attach_reel_video_urls([raw_data], account)
+    # Copy a new Reel only within a short deadline, and don't count an
+    # aborted copy as a failure: the next feed build has more time.
+    attach_reel_video_urls(
+        [raw_data],
+        account,
+        deadline_seconds=REEL_BY_ID_DEADLINE_SECONDS,
+        record_failures=False,
+    )
     raw_data["timestamp"] = time.time()
     return JsonResponse(raw_data)
 

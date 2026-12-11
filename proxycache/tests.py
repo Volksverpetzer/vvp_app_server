@@ -1,6 +1,7 @@
 import os
 import time
 import urllib.parse
+from datetime import timedelta
 from unittest.mock import ANY, MagicMock, patch
 
 import requests
@@ -17,7 +18,7 @@ from proxycache.helper import (
     replace_media_urls,
     replace_media_urls_for_posts,
 )
-from proxycache.models import InstaToken, MirroredReel, TiktokToken
+from proxycache.models import InstaToken, MirroredReel, ReelCopyFailure, TiktokToken
 
 # Create your tests here.
 
@@ -1974,6 +1975,116 @@ class AttachReelVideoUrlsTest(TestCase):
             response.json()["video_url"],
             "https://vvp-video.b-cdn.net/reels/volksverpetzer/14.mp4",
         )
+
+    def test_attach_failed_upload_is_recorded(self, mock_upload, _configured):
+        mock_upload.return_value = False
+        self._attach([_reel("20")])
+        self._attach([_reel("20")])
+        # The second build waits instead of trying again.
+        self.assertEqual(mock_upload.call_count, 1)
+        failure = ReelCopyFailure.objects.get(account="volksverpetzer", post_id="20")
+        self.assertEqual(failure.failures, 1)
+
+    def test_attach_retries_after_backoff(self, mock_upload, _configured):
+        from django.utils.timezone import now
+
+        ReelCopyFailure.objects.create(
+            account="volksverpetzer",
+            post_id="21",
+            failures=2,
+            last_failed_at=now() - timedelta(minutes=21),
+        )
+        mock_upload.return_value = False
+        self._attach([_reel("21")])
+        mock_upload.assert_called_once()
+        self.assertEqual(ReelCopyFailure.objects.get(post_id="21").failures, 3)
+
+    def test_attach_waiting_reel_takes_no_upload_slot(self, mock_upload, _configured):
+        from django.utils.timezone import now
+
+        ReelCopyFailure.objects.create(
+            account="volksverpetzer", post_id="0", failures=1, last_failed_at=now()
+        )
+        mock_upload.return_value = True
+        posts = self._attach([_reel(str(i)) for i in range(4)])
+        self.assertEqual(
+            [call.args[1] for call in mock_upload.call_args_list],
+            [f"reels/volksverpetzer/{i}.mp4" for i in (1, 2, 3)],
+        )
+        self.assertNotIn("video_url", posts[0])
+
+    def test_attach_success_clears_failures(self, mock_upload, _configured):
+        from django.utils.timezone import now
+
+        ReelCopyFailure.objects.create(
+            account="volksverpetzer",
+            post_id="22",
+            failures=1,
+            last_failed_at=now() - timedelta(hours=1),
+        )
+        mock_upload.return_value = True
+        posts = self._attach([_reel("22")])
+        self.assertIn("video_url", posts[0])
+        self.assertFalse(ReelCopyFailure.objects.exists())
+
+    def test_attach_survives_db_error_after_upload(self, mock_upload, _configured):
+        from django.db import DatabaseError
+
+        mock_upload.return_value = True
+        with patch(
+            "proxycache.services.insta_feed.MirroredReel.objects.create",
+            side_effect=DatabaseError("connection lost"),
+        ):
+            with self.assertLogs("proxycache.services.insta_feed", "ERROR"):
+                posts = self._attach([_reel("23")])
+        self.assertEqual(
+            posts[0]["video_url"],
+            "https://vvp-video.b-cdn.net/reels/volksverpetzer/23.mp4",
+        )
+
+    def test_attach_survives_db_error_recording_failure(self, mock_upload, _configured):
+        from django.db import DatabaseError
+
+        mock_upload.return_value = False
+        with patch(
+            "proxycache.services.insta_feed.ReelCopyFailure.objects.create",
+            side_effect=DatabaseError("connection lost"),
+        ):
+            with self.assertLogs("proxycache.services.insta_feed", "ERROR"):
+                posts = self._attach([_reel("24")])
+        self.assertNotIn("video_url", posts[0])
+
+    @patch("proxycache.services.insta_feed.refreshInstaToken")
+    @patch("proxycache.services.insta_feed.requests.get")
+    def test_insta_by_id_copies_with_short_deadline(
+        self, mock_get, mock_refresh, mock_upload, _configured
+    ):
+        from proxycache.services.insta_feed import REEL_BY_ID_DEADLINE_SECONDS
+
+        mock_upload.return_value = False
+        mock_get.return_value.json.return_value = _reel("25")
+        mock_refresh.return_value = ("dummy_token", 3600)  # nosec
+        InstaToken.objects.create(token="dummy_token", expires_in=3600)  # nosec
+        before = time.monotonic()
+        response = Client().get("/proxy/instaById/25")
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("video_url", response.json())
+        deadline = mock_upload.call_args.kwargs["deadline"]
+        self.assertLessEqual(deadline, time.monotonic() + REEL_BY_ID_DEADLINE_SECONDS)
+        self.assertGreaterEqual(deadline, before + REEL_BY_ID_DEADLINE_SECONDS)
+        # An aborted copy here is no failure: the feed build has more time.
+        self.assertFalse(ReelCopyFailure.objects.exists())
+
+    def test_reel_retry_delay_doubles_up_to_max(self, _upload, _configured):
+        from proxycache.services.insta_feed import (
+            REEL_RETRY_MAX,
+            reel_retry_delay,
+        )
+
+        self.assertEqual(reel_retry_delay(0), timedelta(0))
+        self.assertEqual(reel_retry_delay(1), timedelta(minutes=10))
+        self.assertEqual(reel_retry_delay(3), timedelta(minutes=40))
+        self.assertEqual(reel_retry_delay(1000), REEL_RETRY_MAX)
 
 
 class ReelUploadLimitsTest(TestCase):

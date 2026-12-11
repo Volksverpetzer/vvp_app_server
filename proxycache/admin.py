@@ -9,7 +9,7 @@ from django.template.response import TemplateResponse
 from django.urls import path
 from django.utils.translation import gettext_lazy as _
 
-from proxycache.models import InstaToken, MirroredReel
+from proxycache.models import InstaToken, MirroredReel, ReelCopyFailure
 
 
 @admin.register(InstaToken)
@@ -93,6 +93,22 @@ class MirroredReelAdmin(admin.ModelAdmin):
     list_display = ("account", "post_id", "created_at")
     list_filter = ("account",)
     readonly_fields = ("account", "post_id", "path", "created_at")
+
+    def has_add_permission(self, request: HttpRequest) -> bool:
+        return False
+
+    def has_change_permission(self, request: HttpRequest, obj=None) -> bool:
+        return False
+
+
+@admin.register(ReelCopyFailure)
+class ReelCopyFailureAdmin(admin.ModelAdmin):
+    """Reels whose copy failed, with the number of failures. Deleting a
+    record lets the next feed build try that Reel again at once."""
+
+    list_display = ("account", "post_id", "failures", "last_failed_at")
+    list_filter = ("account",)
+    readonly_fields = ("account", "post_id", "failures", "last_failed_at")
 
     def has_add_permission(self, request: HttpRequest) -> bool:
         return False
