@@ -2094,6 +2094,20 @@ class AttachReelVideoUrlsTest(TestCase):
         mock_upload.assert_called_once()
         self.assertFalse(ReelCopyFailure.objects.exists())
 
+    def test_attach_drops_failures_of_copied_reels(self, mock_upload, _configured):
+        from django.utils.timezone import now
+
+        MirroredReel.objects.create(
+            account="volksverpetzer", post_id="28", path="reels/volksverpetzer/28.mp4"
+        )
+        ReelCopyFailure.objects.create(
+            account="volksverpetzer", post_id="28", failures=2, last_failed_at=now()
+        )
+        posts = self._attach([_reel("28")])
+        self.assertIn("video_url", posts[0])
+        self.assertFalse(ReelCopyFailure.objects.exists())
+        mock_upload.assert_not_called()
+
     def test_attach_survives_db_error_reading_failures(self, mock_upload, _configured):
         from django.db import DatabaseError
 

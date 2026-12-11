@@ -120,12 +120,20 @@ def attach_reel_video_urls(
     )
     current = now()
     try:
+        failures = list(
+            ReelCopyFailure.objects.filter(account=account, post_id__in=post_ids)
+        )
+        # A copied Reel's failures are left over from a cleanup that failed
+        # after the copy: drop them, or they would hold back a new copy once
+        # its MirroredReel is deleted.
+        stale = [failure.pk for failure in failures if failure.post_id in mirrored]
+        if stale:
+            ReelCopyFailure.objects.filter(pk__in=stale).delete()
         waiting = {
             failure.post_id
-            for failure in ReelCopyFailure.objects.filter(
-                account=account, post_id__in=post_ids
-            )
-            if current < failure.last_failed_at + reel_retry_delay(failure.failures)
+            for failure in failures
+            if failure.post_id not in mirrored
+            and current < failure.last_failed_at + reel_retry_delay(failure.failures)
         }
     except DatabaseError:
         # Without the backoff a build may retry a failing Reel; the feed
