@@ -2086,6 +2086,29 @@ class AttachReelVideoUrlsTest(TestCase):
         self.assertEqual(reel_retry_delay(3), timedelta(minutes=40))
         self.assertEqual(reel_retry_delay(1000), REEL_RETRY_MAX)
 
+    def test_attach_survives_db_error_reading_failures(self, mock_upload, _configured):
+        from django.db import DatabaseError
+
+        mock_upload.return_value = True
+        with patch(
+            "proxycache.services.insta_feed.ReelCopyFailure.objects.filter",
+            side_effect=DatabaseError("connection lost"),
+        ):
+            with self.assertLogs("proxycache.services.insta_feed", "ERROR"):
+                posts = self._attach([_reel("27")])
+        self.assertIn("video_url", posts[0])
+
+    def test_reel_retry_delay_doubles_up_to_max(self, _upload, _configured):
+        from proxycache.services.insta_feed import (
+            REEL_RETRY_MAX,
+            reel_retry_delay,
+        )
+
+        self.assertEqual(reel_retry_delay(0), timedelta(0))
+        self.assertEqual(reel_retry_delay(1), timedelta(minutes=10))
+        self.assertEqual(reel_retry_delay(3), timedelta(minutes=40))
+        self.assertEqual(reel_retry_delay(1000), REEL_RETRY_MAX)
+
 
 class ReelUploadLimitsTest(TestCase):
     def _prepared(self, body):

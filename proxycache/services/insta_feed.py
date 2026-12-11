@@ -118,13 +118,19 @@ def attach_reel_video_urls(
         )
     )
     current = now()
-    waiting = {
-        failure.post_id
-        for failure in ReelCopyFailure.objects.filter(
-            account=account, post_id__in=post_ids
-        )
-        if current < failure.last_failed_at + reel_retry_delay(failure.failures)
-    }
+    try:
+        waiting = {
+            failure.post_id
+            for failure in ReelCopyFailure.objects.filter(
+                account=account, post_id__in=post_ids
+            )
+            if current < failure.last_failed_at + reel_retry_delay(failure.failures)
+        }
+    except DatabaseError:
+        # Without the backoff a build may retry a failing Reel; the feed
+        # must still be served.
+        logger.exception("Could not read the failed Reel copies")
+        waiting = set()
     uploads = 0
     started = time.monotonic()
     for post in reels:
