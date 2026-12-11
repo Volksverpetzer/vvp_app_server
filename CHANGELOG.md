@@ -1,3 +1,15 @@
+# [1.10.1](https://github.com/Volksverpetzer/vvp_app_server/compare/v1.10.0...v1.10.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **Reel copies** — follow-ups from the Reels review ([#136](https://github.com/Volksverpetzer/vvp_app_server/pull/136)):
+  * `/proxy/instaById` copies a not yet copied Reel only within 8 s, so a deep link to a brand-new Reel no longer waits for the whole copy (up to 45 s). If it takes longer, the answer has no `video_url` and the next feed build copies the Reel. The wait for Bunny's answer after an upload is now capped by the time left too.
+  * A Reel whose copy fails is no longer retried on every feed build: the new `ReelCopyFailure` model counts failures, and builds wait 10 min after the first, doubling up to 24 h, without using one of the 3 upload slots. A successful copy clears the record. A copy aborted at instaById's 8 s deadline doesn't count. The records are listed in the admin; deleting one lets the next build try again at once.
+  * A database error other than `IntegrityError` after a successful upload is logged and the Reel still gets its `video_url`, instead of the whole feed request failing with 500. Errors reading or writing the failure records are logged too.
+  * ⚠️ **Deploy:** runs migration `proxycache.0004_reelcopyfailure`.
+
+
 # [1.10.0](https://github.com/Volksverpetzer/vvp_app_server/compare/v1.9.1...v1.10.0) (2026-12-09)
 
 
@@ -6,6 +18,11 @@
 * **Instagram Reels via Bunny** — `/proxy/instaFeed` and `/proxy/instaById` now give each Reel (`VIDEO` post) a `video_url` on our own Bunny video zone, so the app plays Reels without loading anything from Meta. The server copies each Reel's MP4 into the Bunny storage zone once (streamed, at most 3 new Reels per feed build, within a time budget) and records it in the new `MirroredReel` model; a Reel that isn't copied yet gets no `video_url`. Copying is off unless all four `BUNNY_VIDEO_*` variables are set, so the Mimikama server is unchanged ([#131](https://github.com/Volksverpetzer/vvp_app_server/pull/131))
   * ⚠️ **Deploy:** runs migration `proxycache.0003_mirroredreel`, and needs `BUNNY_VIDEO_STORAGE_ZONE`, `BUNNY_VIDEO_STORAGE_HOST`, `BUNNY_VIDEO_PUBLIC_URL` and the secret `BUNNY_VIDEO_STORAGE_KEY` on the Volksverpetzer container.
 * **Startup log for Reel copying** — each process start logs `Reel copying is on`, or `Reel copying is off: … not set` naming the missing or empty `BUNNY_VIDEO_*` variables (names only, never values) ([#132](https://github.com/Volksverpetzer/vvp_app_server/pull/132))
+
+
+### Bug Fixes
+
+* **Reel upload deadline** — the 45 s limit for copying Reels during a feed build was only checked between downloaded chunks, so a stalled download from Meta could hold the build for another 30 s. A timer now cuts the download off at the deadline ([#135](https://github.com/Volksverpetzer/vvp_app_server/pull/135))
 
 
 ### Chores
