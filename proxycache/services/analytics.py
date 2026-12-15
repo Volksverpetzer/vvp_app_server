@@ -351,6 +351,14 @@ def map(request: HttpRequest):
     if entry:
         return HttpResponse(entry["data"], content_type="image/png")
 
+    # Counts first: while Plausible is paused this fails at once, without
+    # downloading the GeoJSON or loading the heavy libraries below.
+    try:
+        normalized = _fetch_region_counts(metric)
+    except Exception as e:
+        _log_failure("map", e)
+        return HttpResponse(status=502)
+
     import geopandas as gpd
     import matplotlib.colors as mcolors
     import pandas as pd
@@ -363,7 +371,6 @@ def map(request: HttpRequest):
         geo_resp = requests.get(url, timeout=15)
         geo_resp.raise_for_status()
         germany = gpd.read_file(io.BytesIO(geo_resp.content))
-        normalized = _fetch_region_counts(metric)
         processed_data = [
             {"region": key, "normalized": value} for key, value in normalized.items()
         ]

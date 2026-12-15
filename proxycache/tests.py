@@ -1258,6 +1258,19 @@ class PlausibleFailureTest(TestCase):
         self.assertIsNone(logs.records[0].exc_info)
         self.assertEqual(mock_post.call_count, 1)
 
+    @override_settings(RATELIMIT_ENABLE=False)
+    @patch("proxycache.services.analytics.requests.get")
+    @patch("proxycache.services.analytics.cache_get", return_value=None)
+    @patch("proxycache.services.analytics.requests.post")
+    def test_map_skips_geojson_download_when_plausible_fails(
+        self, mock_post, _cg, mock_get
+    ):
+        mock_post.return_value = self._resp(503)
+        with self.assertLogs("proxycache.services.analytics", "WARNING"):
+            response = self.client.get(reverse("map"))
+        self.assertEqual(response.status_code, 502)
+        mock_get.assert_not_called()
+
     @patch("proxycache.services.analytics.cache_set")
     @patch("proxycache.services.analytics.cache_get", return_value=None)
     @patch("proxycache.services.analytics.requests.post")
