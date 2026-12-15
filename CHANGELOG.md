@@ -1,3 +1,19 @@
+# [1.10.2](https://github.com/Volksverpetzer/vvp_app_server/compare/v1.10.1...v1.10.2) (2026-12-15)
+
+
+### Bug Fixes
+
+* **Plausible failures** — all Plausible endpoints (`/proxy/shares`, `links`, `stats`, `favs`, `regions`, `map`) go through one call that logs Plausible's status code and the start of its answer, once per failed call ([#140](https://github.com/Volksverpetzer/vvp_app_server/pull/140)):
+  * After a refusal (quota or rate limit, auth), a 5xx, invalid JSON or a network error, Plausible isn't called for 60 s, or for its `Retry-After` (seconds or HTTP-date) up to 1 h, per process. Stored counts are served meanwhile; counts without a stored value answer 502 at once instead of holding a Gunicorn thread for up to 10 s. A 400/404/422 starts no pause.
+  * `/proxy/stats/` asks WordPress for the post date only after Plausible answered, and `/proxy/map` queries Plausible before downloading the GeoJSON and loading geopandas/matplotlib.
+  * Background: on 2026-12-15 the account went over its Plausible quota; uncached share counts answered 502 and the logs didn't say why.
+
+
+### Chores
+
+* **Dependencies** — google-api-python-client 2.204.1, ruff 0.17.7, django-stubs 6.1.3 ([#139](https://github.com/Volksverpetzer/vvp_app_server/pull/139))
+
+
 # [1.10.1](https://github.com/Volksverpetzer/vvp_app_server/compare/v1.10.0...v1.10.1) (2026-12-11)
 
 
