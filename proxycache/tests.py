@@ -18,6 +18,7 @@ from proxycache.helper import (
     replace_media_urls,
     replace_media_urls_for_posts,
 )
+from proxycache.services.analytics import reset_plausible_cooldown
 from proxycache.models import InstaToken, MirroredReel, ReelCopyFailure, TiktokToken
 
 # Create your tests here.
@@ -702,6 +703,7 @@ class ProxyTest(TestCase):
 
 class AnalyticsSiteTests(TestCase):
     def setUp(self):
+        reset_plausible_cooldown()
         self.client = Client()
 
     def _mock_plausible(self, mock_post, value=42):
@@ -841,6 +843,7 @@ class AnalyticsSiteTests(TestCase):
 
 class AnalyticsLinksTest(TestCase, Client):
     def setUp(self):
+        reset_plausible_cooldown()
         # use real PLAUSIBLE_TOKEN from environment
         self.client = Client()
 
@@ -898,6 +901,7 @@ class AnalyticsLinksTest(TestCase, Client):
 
 class AnalyticsMapTest(TestCase):
     def setUp(self):
+        reset_plausible_cooldown()
         self.client = Client()
 
     @patch("proxycache.services.analytics.cache_get")
@@ -1075,6 +1079,7 @@ class AnalyticsMapTest(TestCase):
 
 class AnalyticsRegionsTest(TestCase):
     def setUp(self):
+        reset_plausible_cooldown()
         self.client = Client()
 
     def _plausible(self, results):
@@ -1137,6 +1142,97 @@ class AnalyticsRegionsTest(TestCase):
         response = self.client.get(reverse("regions") + "?metric=shares")
         self.assertEqual(response.status_code, 200)
         self.assertIn("DE.BE,Berlin,1", response.content.decode())
+
+
+class PlausibleFailureTest(TestCase):
+    """A refused or broken Plausible pauses calls instead of being hit per request."""
+
+    def setUp(self):
+        self.client = Client()
+        reset_plausible_cooldown()
+        self.addCleanup(reset_plausible_cooldown)
+
+    @staticmethod
+    def _resp(status, headers=None, results=None):
+        return MagicMock(
+            status_code=status,
+            headers=headers or {},
+            text='{"error": "quota"}',
+            json=lambda: {"results": results or []},
+        )
+
+    @patch("proxycache.services.analytics.cache_set")
+    @patch("proxycache.services.analytics.cache_get", return_value=None)
+    @patch("proxycache.services.analytics.requests.post")
+    def test_refusal_is_logged_with_status_and_pauses_all_endpoints(
+        self, mock_post, _cg, _cs
+    ):
+        mock_post.return_value = self._resp(402)
+        with self.assertLogs("proxycache.services.analytics", "WARNING") as logs:
+            first = self.client.get(reverse("shares", args=["foo/bar/"]))
+        self.assertEqual(first.status_code, 502)
+        self.assertIn("402", logs.output[0])
+        self.assertIn("quota", logs.output[0])
+        self.assertEqual(mock_post.call_count, 1)
+
+        # Other Plausible endpoints don't call it while the pause lasts.
+        self.assertEqual(
+            self.client.get(reverse("links", args=["foo/bar"])).status_code, 502
+        )
+        self.assertEqual(
+            self.client.get(reverse("favs", args=["foo/bar"])).status_code, 502
+        )
+        self.assertEqual(mock_post.call_count, 1)
+
+    @patch("proxycache.services.analytics.requests.get")
+    @patch("proxycache.services.analytics.cache_set")
+    @patch("proxycache.services.analytics.cache_get")
+    @patch("proxycache.services.analytics.requests.post")
+    def test_cached_counts_are_served_during_the_pause(
+        self, mock_post, mock_cache_get, _cs, mock_wp
+    ):
+        mock_post.side_effect = requests.ConnectionError("down")
+        mock_cache_get.return_value = {"data": {"pageviews": 7}, "fetched_at": None}
+        for _ in range(3):
+            response = self.client.get(reverse("stats", args=["foo/bar"]))
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {"pageviews": 7})
+        self.assertEqual(mock_post.call_count, 1)
+        # No WordPress lookup either: its result only sets the TTL.
+        mock_wp.assert_not_called()
+
+    @patch("proxycache.services.analytics.time.monotonic")
+    @patch("proxycache.services.analytics.cache_set")
+    @patch("proxycache.services.analytics.cache_get", return_value=None)
+    @patch("proxycache.services.analytics.requests.post")
+    def test_pause_follows_retry_after_then_calls_again(
+        self, mock_post, _cg, _cs, mock_now
+    ):
+        mock_now.return_value = 1000.0
+        mock_post.return_value = self._resp(429, {"Retry-After": "120"})
+        with self.assertLogs("proxycache.services.analytics", "WARNING"):
+            self.client.get(reverse("favs", args=["a"]))
+        mock_now.return_value = 1000.0 + 119
+        self.client.get(reverse("favs", args=["a"]))
+        self.assertEqual(mock_post.call_count, 1)
+
+        mock_post.return_value = self._resp(200, results=[{"metrics": [3]}])
+        mock_now.return_value = 1000.0 + 121
+        response = self.client.get(reverse("favs", args=["a"]))
+        self.assertEqual(response.json(), {"events": 3})
+        self.assertEqual(mock_post.call_count, 2)
+
+    @patch("proxycache.services.analytics.cache_set")
+    @patch("proxycache.services.analytics.cache_get", return_value=None)
+    @patch("proxycache.services.analytics.requests.post")
+    def test_bad_query_does_not_pause_other_queries(self, mock_post, _cg, _cs):
+        mock_post.return_value = self._resp(400)
+        with self.assertLogs("proxycache.services.analytics", "WARNING"):
+            self.client.get(reverse("favs", args=["a"]))
+        mock_post.return_value = self._resp(200, results=[{"metrics": [5]}])
+        response = self.client.get(reverse("favs", args=["b"]))
+        self.assertEqual(response.json(), {"events": 5})
+        self.assertEqual(mock_post.call_count, 2)
 
 
 class CacheUtilsTest(TestCase):
