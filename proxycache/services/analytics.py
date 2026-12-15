@@ -5,6 +5,7 @@ import threading
 import time
 from datetime import datetime
 from datetime import timezone as dt_timezone
+from email.utils import parsedate_to_datetime
 from typing import Optional
 
 import requests
@@ -52,14 +53,28 @@ def reset_plausible_cooldown() -> None:
         _plausible_blocked_until = 0.0
 
 
+def _retry_after_seconds(retry_after: Optional[str]) -> Optional[float]:
+    """Retry-After as seconds: delta-seconds or an HTTP-date, else None."""
+    if not retry_after:
+        return None
+    try:
+        return float(retry_after)
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(retry_after)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=dt_timezone.utc)
+    return when.timestamp() - time.time()
+
+
 def _start_plausible_cooldown(retry_after: Optional[str]) -> float:
     global _plausible_blocked_until
-    seconds = float(PLAUSIBLE_COOLDOWN)
-    try:
-        if retry_after is not None:
-            seconds = float(retry_after)
-    except ValueError:
-        pass  # HTTP-date form: keep the default
+    seconds = _retry_after_seconds(retry_after)
+    if seconds is None:
+        seconds = float(PLAUSIBLE_COOLDOWN)
     seconds = min(max(seconds, PLAUSIBLE_COOLDOWN), PLAUSIBLE_MAX_COOLDOWN)
     with _plausible_lock:
         _plausible_blocked_until = max(

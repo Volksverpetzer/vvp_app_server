@@ -1222,6 +1222,26 @@ class PlausibleFailureTest(TestCase):
         self.assertEqual(response.json(), {"events": 3})
         self.assertEqual(mock_post.call_count, 2)
 
+    @patch("proxycache.services.analytics.time.time", return_value=1_704_067_200.0)
+    @patch("proxycache.services.analytics.time.monotonic")
+    @patch("proxycache.services.analytics.cache_set")
+    @patch("proxycache.services.analytics.cache_get", return_value=None)
+    @patch("proxycache.services.analytics.requests.post")
+    def test_pause_follows_retry_after_http_date(
+        self, mock_post, _cg, _cs, mock_now, _wall
+    ):
+        # 1_704_067_200 is Mon, 01 Jan 2024 00:00:00 GMT; asked to wait 20 min.
+        mock_now.return_value = 1000.0
+        mock_post.return_value = self._resp(
+            429, {"Retry-After": "Mon, 01 Jan 2024 00:20:00 GMT"}
+        )
+        with self.assertLogs("proxycache.services.analytics", "WARNING") as logs:
+            self.client.get(reverse("favs", args=["a"]))
+        self.assertIn("pausing 1200 s", logs.output[0])
+        mock_now.return_value = 1000.0 + 1199
+        self.client.get(reverse("favs", args=["a"]))
+        self.assertEqual(mock_post.call_count, 1)
+
     @patch("proxycache.services.analytics.cache_set")
     @patch("proxycache.services.analytics.cache_get", return_value=None)
     @patch("proxycache.services.analytics.requests.post")
