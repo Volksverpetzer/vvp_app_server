@@ -115,7 +115,17 @@ def _plausible_query(payload: dict) -> dict:
                 seconds,
             )
         raise PlausibleUnavailable(f"status {resp.status_code}")
-    return resp.json()
+    try:
+        data = resp.json()
+    except ValueError as e:  # requests' JSONDecodeError is a ValueError
+        seconds = _start_plausible_cooldown(None)
+        logger.warning(
+            "Plausible returned invalid JSON: %s; pausing %.0f s",
+            (resp.text or "")[:200],
+            seconds,
+        )
+        raise PlausibleUnavailable("invalid JSON") from e
+    return data
 
 
 def _log_failure(view: str, error: Exception) -> None:

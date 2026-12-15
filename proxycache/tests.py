@@ -1245,6 +1245,22 @@ class PlausibleFailureTest(TestCase):
     @patch("proxycache.services.analytics.cache_set")
     @patch("proxycache.services.analytics.cache_get", return_value=None)
     @patch("proxycache.services.analytics.requests.post")
+    def test_invalid_json_pauses_without_traceback(self, mock_post, _cg, _cs):
+        broken = MagicMock(status_code=200, headers={}, text="<html>oops")
+        broken.json.side_effect = requests.exceptions.JSONDecodeError("x", "", 0)
+        mock_post.return_value = broken
+        with self.assertLogs("proxycache.services.analytics", "WARNING") as logs:
+            first = self.client.get(reverse("favs", args=["a"]))
+            self.client.get(reverse("favs", args=["b"]))
+        self.assertEqual(first.status_code, 502)
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("invalid JSON", logs.output[0])
+        self.assertIsNone(logs.records[0].exc_info)
+        self.assertEqual(mock_post.call_count, 1)
+
+    @patch("proxycache.services.analytics.cache_set")
+    @patch("proxycache.services.analytics.cache_get", return_value=None)
+    @patch("proxycache.services.analytics.requests.post")
     def test_bad_query_does_not_pause_other_queries(self, mock_post, _cg, _cs):
         mock_post.return_value = self._resp(400)
         with self.assertLogs("proxycache.services.analytics", "WARNING"):
