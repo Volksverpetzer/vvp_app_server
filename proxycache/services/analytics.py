@@ -5,6 +5,7 @@ import threading
 import time
 from datetime import datetime
 from datetime import timezone as dt_timezone
+from email.utils import parsedate_to_datetime
 from typing import Optional
 
 import requests
@@ -31,6 +32,107 @@ SHORT_CACHE_TTL = 60 * 5  # 5 minutes
 LONG_CACHE_TTL = 60 * 60 * 24  # 1 day
 
 DEFAULT_SITE = "volksverpetzer.de"
+
+PLAUSIBLE_QUERY_URL = "https://plausible.io/api/v2/query"
+# After Plausible refuses or fails, calls pause for this long (or for its
+# Retry-After, capped) so every app request doesn't wait on a broken upstream:
+# cached counts are served meanwhile, uncached ones fail fast.
+PLAUSIBLE_COOLDOWN = 60
+PLAUSIBLE_MAX_COOLDOWN = 60 * 60
+_plausible_blocked_until = 0.0
+_plausible_lock = threading.Lock()
+
+
+class PlausibleUnavailable(Exception):
+    """Plausible failed or is cooling down; already logged by _plausible_query."""
+
+
+def reset_plausible_cooldown() -> None:
+    global _plausible_blocked_until
+    with _plausible_lock:
+        _plausible_blocked_until = 0.0
+
+
+def _retry_after_seconds(retry_after: Optional[str]) -> Optional[float]:
+    """Retry-After as seconds: delta-seconds or an HTTP-date, else None."""
+    if not retry_after:
+        return None
+    try:
+        return float(retry_after)
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(retry_after)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=dt_timezone.utc)
+    return when.timestamp() - time.time()
+
+
+def _start_plausible_cooldown(retry_after: Optional[str]) -> float:
+    global _plausible_blocked_until
+    seconds = _retry_after_seconds(retry_after)
+    if seconds is None:
+        seconds = float(PLAUSIBLE_COOLDOWN)
+    seconds = min(max(seconds, PLAUSIBLE_COOLDOWN), PLAUSIBLE_MAX_COOLDOWN)
+    with _plausible_lock:
+        _plausible_blocked_until = max(
+            _plausible_blocked_until, time.monotonic() + seconds
+        )
+    return seconds
+
+
+def _plausible_query(payload: dict) -> dict:
+    """POST a Stats API v2 query and return the decoded JSON.
+
+    Raises PlausibleUnavailable on any failure. Failures that aren't about this
+    one query (quota or rate limit, auth, 5xx, network) start a cooldown during
+    which calls fail at once instead of reaching Plausible.
+    """
+    if time.monotonic() < _plausible_blocked_until:
+        raise PlausibleUnavailable("cooling down")
+    headers = {"Authorization": f"Bearer {os.environ.get('PLAUSIBLE_TOKEN', '')}"}
+    try:
+        resp = requests.post(
+            PLAUSIBLE_QUERY_URL, json=payload, headers=headers, timeout=10
+        )
+    except requests.RequestException as e:
+        seconds = _start_plausible_cooldown(None)
+        logger.warning("Plausible request failed (%s); pausing %.0f s", e, seconds)
+        raise PlausibleUnavailable(str(e)) from e
+    if resp.status_code != 200:
+        body = (resp.text or "")[:200]
+        if resp.status_code in (400, 404, 422):
+            # Something about this query; other queries may still work.
+            logger.warning("Plausible returned %s: %s", resp.status_code, body)
+        else:
+            seconds = _start_plausible_cooldown(resp.headers.get("Retry-After"))
+            logger.warning(
+                "Plausible returned %s: %s; pausing %.0f s",
+                resp.status_code,
+                body,
+                seconds,
+            )
+        raise PlausibleUnavailable(f"status {resp.status_code}")
+    try:
+        data = resp.json()
+    except ValueError as e:  # requests' JSONDecodeError is a ValueError
+        seconds = _start_plausible_cooldown(None)
+        logger.warning(
+            "Plausible returned invalid JSON: %s; pausing %.0f s",
+            (resp.text or "")[:200],
+            seconds,
+        )
+        raise PlausibleUnavailable("invalid JSON") from e
+    return data
+
+
+def _log_failure(view: str, error: Exception) -> None:
+    # Plausible failures are logged once, by _plausible_query.
+    if not isinstance(error, PlausibleUnavailable):
+        logger.exception("Error in %s: %s", view, error)
+
 
 # Event names that count as a page view. Plausible's own "pageview" (website,
 # and the app from the release that renamed its event) plus the custom
@@ -122,17 +224,8 @@ def _fetch_region_counts(metric: str) -> dict[str, float]:
             ["is", "event:name", REGION_METRICS[metric]],
         ],
     }
-    headers = {"Authorization": f"Bearer {os.environ.get('PLAUSIBLE_TOKEN', '')}"}
-    resp = requests.post(
-        "https://plausible.io/api/v2/query",
-        json=payload,
-        headers=headers,
-        timeout=10,
-    )
-    if resp.status_code != 200:
-        raise ValueError("bad status")
     counts = {key: 0 for key in REGION_MAPPING}
-    for r in resp.json().get("results", []):
+    for r in _plausible_query(payload).get("results", []):
         parts = str(r["dimensions"][0] or "").split("-")
         key = parts[1] if len(parts) > 1 else parts[0]
         if key in counts:
@@ -156,7 +249,6 @@ def shares(request: HttpRequest, path: Optional[str] = None) -> HttpResponse:
     entry = cache_get(cache_key)
     cached_data = entry.get("data") if entry else None
     fetched_at = _fetched_at(entry)
-    headers = {"Authorization": "Bearer " + os.environ["PLAUSIBLE_TOKEN"]}
     # serve cache if fresh
     if fetched_at and (timezone.now() - fetched_at).total_seconds() < SHORT_CACHE_TTL:
         return JsonResponse(cached_data)
@@ -171,20 +263,14 @@ def shares(request: HttpRequest, path: Optional[str] = None) -> HttpResponse:
         clean_path = path.lstrip("/")
         payload["filters"].append(["is", "event:page", ["/" + clean_path]])
     try:
-        resp = requests.post(
-            "https://plausible.io/api/v2/query",
-            json=payload,
-            headers=headers,
-            timeout=10,
-        )
-        resp.raise_for_status()
-        data = resp.json().get("results", [])
+        data = _plausible_query(payload).get("results", [])
         result = {"events": data[0]["metrics"][0] if data else 0}
         cache_set(
             cache_key, {"data": result, "fetched_at": timezone.now()}, SHORT_CACHE_TTL
         )
         return JsonResponse(result)
-    except Exception:
+    except Exception as e:
+        _log_failure("shares", e)
         if cached_data is not None:
             cache_set(
                 cache_key,
@@ -208,12 +294,9 @@ def links(request: HttpRequest, remaining: str) -> HttpResponse:
     if fetched_at and (timezone.now() - fetched_at).total_seconds() < SHORT_CACHE_TTL:
         return JsonResponse(cached_data)
     # live fetch
-    # live fetch headers
-    headers = {"Authorization": f"Bearer {os.environ.get('PLAUSIBLE_TOKEN', '')}"}
     page = f"/{remaining}/"
     try:
-        # Use Plausible v2 breakdown endpoint with required period parameter
-        url = "https://plausible.io/api/v2/query"
+        # Plausible v2 breakdown by outbound URL
         payload = {
             "site_id": site,
             "metrics": ["events"],
@@ -224,9 +307,7 @@ def links(request: HttpRequest, remaining: str) -> HttpResponse:
                 ["is", "event:name", ["Outbound Link: Click"]],
             ],
         }
-        resp = requests.post(url, headers=headers, json=payload, timeout=10)
-        resp.raise_for_status()
-        raw = resp.json().get("results", [])
+        raw = _plausible_query(payload).get("results", [])
         links = [
             {
                 "visitors": item.get("metrics")[0],
@@ -243,7 +324,7 @@ def links(request: HttpRequest, remaining: str) -> HttpResponse:
         )
         return JsonResponse(result)
     except Exception as e:
-        logger.exception("Error in links: %s", e)
+        _log_failure("links", e)
         if cached_data is not None:
             cache_set(
                 cache_key,
@@ -270,6 +351,14 @@ def map(request: HttpRequest):
     if entry:
         return HttpResponse(entry["data"], content_type="image/png")
 
+    # Counts first: while Plausible is paused this fails at once, without
+    # downloading the GeoJSON or loading the heavy libraries below.
+    try:
+        normalized = _fetch_region_counts(metric)
+    except Exception as e:
+        _log_failure("map", e)
+        return HttpResponse(status=502)
+
     import geopandas as gpd
     import matplotlib.colors as mcolors
     import pandas as pd
@@ -282,7 +371,6 @@ def map(request: HttpRequest):
         geo_resp = requests.get(url, timeout=15)
         geo_resp.raise_for_status()
         germany = gpd.read_file(io.BytesIO(geo_resp.content))
-        normalized = _fetch_region_counts(metric)
         processed_data = [
             {"region": key, "normalized": value} for key, value in normalized.items()
         ]
@@ -353,7 +441,7 @@ def map(request: HttpRequest):
 
         return HttpResponse(img_data, content_type="image/png")
     except Exception as e:
-        logger.exception("Error in map: %s", e)
+        _log_failure("map", e)
         return HttpResponse(status=502)
 
 
@@ -431,8 +519,6 @@ def stats(request: HttpRequest, remaining: str) -> JsonResponse | HttpResponse:
     cache_key = "analytics:stats:" + request.get_full_path()
     entry = cache_get(cache_key)
     cached = entry.get("data") if entry else None
-    date_delta = get_delta(page, site)
-    headers = {"Authorization": "Bearer " + os.environ["PLAUSIBLE_TOKEN"]}
     payload = {
         "site_id": site,
         "metrics": ["events"],
@@ -443,18 +529,12 @@ def stats(request: HttpRequest, remaining: str) -> JsonResponse | HttpResponse:
         ],
     }
     try:
-        resp = requests.post(
-            "https://plausible.io/api/v2/query",
-            json=payload,
-            headers=headers,
-            timeout=10,
-        )
-        if resp.status_code != 200:
-            raise ValueError("bad status")
-        data = resp.json()
-        results = data.get("results", [])
+        results = _plausible_query(payload).get("results", [])
         pageviews = results[0]["metrics"][0] if results else 0
         result = {"pageviews": pageviews}
+        # Only after Plausible answered: it's a WordPress request, and the
+        # TTL is all it's needed for.
+        date_delta = get_delta(page, site)
         cache_set(
             cache_key,
             {"data": result, "fetched_at": timezone.now()},
@@ -462,7 +542,7 @@ def stats(request: HttpRequest, remaining: str) -> JsonResponse | HttpResponse:
         )
         return JsonResponse(result)
     except Exception as e:
-        logger.exception("Error in stats: %s", e)
+        _log_failure("stats", e)
         if cached is not None:
             return JsonResponse(cached)
         return HttpResponse(status=502)
@@ -477,7 +557,6 @@ def faves(request: HttpRequest, remaining: str) -> JsonResponse | HttpResponse:
     cache_key = "analytics:faves:" + request.get_full_path()
     entry = cache_get(cache_key)
     cached = entry.get("data") if entry else None
-    headers = {"Authorization": "Bearer " + os.environ["PLAUSIBLE_TOKEN"]}
     page = f"/{remaining}/"
     payload = {
         "site_id": site,
@@ -486,16 +565,7 @@ def faves(request: HttpRequest, remaining: str) -> JsonResponse | HttpResponse:
         "filters": [["is", "event:name", ["favorite"]], ["is", "event:page", [page]]],
     }
     try:
-        resp = requests.post(
-            "https://plausible.io/api/v2/query",
-            json=payload,
-            headers=headers,
-            timeout=10,
-        )
-        if resp.status_code != 200:
-            raise ValueError("bad status")
-        data = resp.json()
-        results = data.get("results", [])
+        results = _plausible_query(payload).get("results", [])
         events = results[0]["metrics"][0] if results else 0
         result = {"events": events}
         cache_set(
@@ -503,7 +573,7 @@ def faves(request: HttpRequest, remaining: str) -> JsonResponse | HttpResponse:
         )
         return JsonResponse(result)
     except Exception as e:
-        logger.exception("Error in faves: %s", e)
+        _log_failure("faves", e)
         if cached is not None:
             return JsonResponse(cached)
         return HttpResponse(status=502)
@@ -528,7 +598,7 @@ def regions(request: HttpRequest) -> JsonResponse | HttpResponse:
         response["Content-Disposition"] = 'attachment; filename="region-stats.csv"'
         return response
     except Exception as e:
-        logger.exception("Error in regions: %s", e)
+        _log_failure("regions", e)
         if cached is not None:
             response = HttpResponse(cached, content_type="text/csv")
             response["Content-Disposition"] = 'attachment; filename="region-stats.csv"'
