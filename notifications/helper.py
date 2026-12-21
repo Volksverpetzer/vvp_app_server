@@ -57,6 +57,18 @@ def _build_push_client() -> PushClient:
     return PushClient(session=session)
 
 
+# Devices per django-q task. The webhook schedules one task per batch, and
+# each async_task call costs ~0.1 s inside the webhook request, so bigger
+# batches keep the publish fast. The SDK splits a batch into Expo requests of
+# 100 messages (Expo's per-request limit).
+PUSH_BATCH_SIZE = 500
+# Pause after each batch. Expo allows ~600 notifications per second per
+# project; one 500-device batch every couple of seconds stays far below that.
+# This used to be 15 s per 100 devices, which made a fact-check push to ~20k
+# devices take over an hour.
+PUSH_BATCH_PAUSE_SECONDS = 1
+
+
 def send_push_message_delayed(
     devices: list[NotificationDevice],
     title: str,
@@ -65,9 +77,9 @@ def send_push_message_delayed(
     image: str | None = None,
     channel_id: str | None = None,
 ):
-    """Excetute send_push_message but wait 15 seconds."""
+    """Execute send_push_message, then pause briefly to pace the batches."""
     send_push_message(devices, title, body, extra, image=image, channel_id=channel_id)
-    time.sleep(15)
+    time.sleep(PUSH_BATCH_PAUSE_SECONDS)
 
 
 def send_push_message(
@@ -81,25 +93,30 @@ def send_push_message(
     # `channel_id` is the Android notification channel the app created for this
     # push type (new_post / new_fact_check / new_pruefpunkt). Without it Android
     # files the push under a generic "Miscellaneous" channel.
-    # Filter out devices that already have a push message with the same title
-    devices_to_notify = []
-    mismatched_prior_images: set[str | None] = set()
-    skipped_count = 0
-    for device in devices:
-        # Check if a push log with the same title already exists for this device
-        prior_log = (
-            PushMessageLog.objects.filter(to=device, body=body, title=title)
-            .order_by("-date", "-id")
-            .first()
+    devices = list(devices)
+    # Skip devices that already got a push with the same title and body. One
+    # query for the whole batch: the latest prior log per device decides.
+    prior_logs = (
+        PushMessageLog.objects.filter(
+            to__in=[d.pk for d in devices], body=body, title=title
         )
-        if prior_log is None:
-            devices_to_notify.append(device)
-        else:
-            skipped_count += 1
-            prior_data = prior_log.data if isinstance(prior_log.data, dict) else {}
-            prior_image = prior_data.get("image")
-            if prior_image != image:
-                mismatched_prior_images.add(prior_image)
+        .order_by("to_id", "-date", "-id")
+        .values_list("to_id", "data")
+    )
+    prior_image_by_device: dict[int, str | None] = {}
+    for device_id, data in prior_logs:
+        if device_id in prior_image_by_device:
+            continue
+        prior_data = data if isinstance(data, dict) else {}
+        prior_image_by_device[device_id] = prior_data.get("image")
+
+    devices_to_notify = [d for d in devices if d.pk not in prior_image_by_device]
+    skipped_count = len(devices) - len(devices_to_notify)
+    mismatched_prior_images = {
+        prior_image
+        for prior_image in prior_image_by_device.values()
+        if prior_image != image
+    }
 
     if mismatched_prior_images:
         logger.warning(
@@ -164,29 +181,27 @@ def send_push_message(
         )
         raise
 
-    # Map responses back to devices
-    for i, response in enumerate(responses):
-        device = devices_to_notify[i]
+    # Map responses back to devices. A failed ticket must not stop the loop:
+    # every message before and after it was already sent, and without its log
+    # row a later re-fire would push it a second time and process_receipts
+    # would never check it.
+    logs: list[PushMessageLog] = []
+    unregistered: list[int] = []
+    failed = 0
+    for device, response in zip(devices_to_notify, responses):
         try:
-            # We got a response back, but we don't know whether it's an error yet.
-            # This call raises errors so we can handle them with normal exception
-            # flows.
+            # We got a response back, but we don't know whether it's an error
+            # yet. This call raises errors so we can handle them with normal
+            # exception flows.
             response.validate_response()
-            PushMessageLog.objects.create(
-                to=device,
-                body=body,
-                title=title,
-                data={"ticket": response.__dict__, **(extra or {}), "image": image},
-                id=response.id,
-                checked=False,
-            )
         except DeviceNotRegisteredError:
-            # Mark the push token as inactive
+            # The app was uninstalled or the token invalidated.
             logger.info("Device no longer registered: %s", device.expo_token)
-            device.delete()
-            return
+            unregistered.append(device.pk)
+            continue
         except PushTicketError as exc:
             # Encountered some other per-notification error.
+            failed += 1
             logger.error(
                 "PushTicketError for token=%s, message=%s, extra=%s, response=%s",
                 device.expo_token,
@@ -194,16 +209,39 @@ def send_push_message(
                 extra,
                 exc.push_response._asdict(),
             )
-            raise
+            continue
         except Exception:
             # Encountered some other error.
+            failed += 1
             logger.exception(
                 "Unexpected error for token=%s, message=%s, extra=%s",
                 device.expo_token,
                 title,
                 extra,
             )
-            raise
+            continue
+        logs.append(
+            PushMessageLog(
+                to=device,
+                body=body,
+                title=title,
+                data={"ticket": response.__dict__, **(extra or {}), "image": image},
+                id=response.id,
+                checked=False,
+            )
+        )
+
+    PushMessageLog.objects.bulk_create(logs)
+    if unregistered:
+        NotificationDevice.objects.filter(pk__in=unregistered).delete()
+    if failed:
+        logger.error(
+            "send_push_message: %d of %d ticket(s) failed for title=%s body=%s",
+            failed,
+            len(devices_to_notify),
+            title,
+            body,
+        )
 
 
 def check_receipts(responses: Iterable[PushMessage]):

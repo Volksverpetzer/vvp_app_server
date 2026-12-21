@@ -976,7 +976,7 @@ class SendPushMessageTest(TestCase):
             )
         mock_build.return_value.publish_multiple.assert_not_called()
 
-    @patch("notifications.helper.PushMessageLog.objects.create")
+    @patch("notifications.helper.PushMessageLog.objects.bulk_create")
     @patch("notifications.helper._build_push_client")
     def test_successful_send_creates_log(self, mock_build, mock_log_create):
         ticket = MagicMock()
@@ -989,6 +989,9 @@ class SendPushMessageTest(TestCase):
         send_push_message([self.device], "title", "body")
 
         mock_log_create.assert_called_once()
+        [log] = mock_log_create.call_args.args[0]
+        self.assertEqual(log.id, "ticket-1")
+        self.assertEqual(log.to, self.device)
 
     @patch("notifications.helper._build_push_client")
     def test_device_not_registered_deletes_device(self, mock_build):
@@ -1004,6 +1007,93 @@ class SendPushMessageTest(TestCase):
         send_push_message([self.device], "title", "new-body")
         self.assertFalse(NotificationDevice.objects.filter(pk=self.device.pk).exists())
 
+    def _tickets(self, *outcomes):
+        """One MagicMock ticket per outcome: an exception to raise from
+        validate_response, or a ticket id for a successful send."""
+        from exponent_server_sdk import PushTicket
+
+        tickets = []
+        for outcome in outcomes:
+            if isinstance(outcome, Exception):
+                ticket = MagicMock()
+                ticket.validate_response.side_effect = outcome
+            else:
+                ticket = PushTicket(
+                    push_message=None, status="ok", message="", details=None, id=outcome
+                )
+            tickets.append(ticket)
+        return tickets
+
+    @patch("notifications.helper._build_push_client")
+    def test_unregistered_device_does_not_stop_logging_the_rest(self, mock_build):
+        from exponent_server_sdk import DeviceNotRegisteredError
+        from notifications.helper import send_push_message
+
+        gone = NotificationDevice.objects.create(expo_token="ExponentPushToken[gone]")
+        after = NotificationDevice.objects.create(expo_token="ExponentPushToken[after]")
+        mock_build.return_value.publish_multiple.return_value = self._tickets(
+            "ticket-first",
+            DeviceNotRegisteredError(
+                MagicMock(
+                    errors=[], status="error", message="NotRegistered", details={}
+                )
+            ),
+            "ticket-after",
+        )
+
+        send_push_message([self.device, gone, after], "title", "body")
+
+        self.assertFalse(NotificationDevice.objects.filter(pk=gone.pk).exists())
+        self.assertEqual(
+            set(PushMessageLog.objects.values_list("id", "to_id")),
+            {("ticket-first", self.device.pk), ("ticket-after", after.pk)},
+        )
+
+    @patch("notifications.helper._build_push_client")
+    def test_ticket_error_is_logged_and_other_tickets_are_kept(self, mock_build):
+        from exponent_server_sdk import PushTicketError
+        from notifications.helper import send_push_message
+
+        other = NotificationDevice.objects.create(expo_token="ExponentPushToken[ok]")
+        push_response = MagicMock()
+        push_response._asdict.return_value = {"status": "error"}
+        mock_build.return_value.publish_multiple.return_value = self._tickets(
+            PushTicketError(push_response), "ticket-ok"
+        )
+
+        with self.assertLogs("notifications.helper", level="ERROR") as logs:
+            send_push_message([self.device, other], "title", "body")
+
+        self.assertIn("1 of 2 ticket(s) failed", "\n".join(logs.output))
+        self.assertEqual(
+            list(PushMessageLog.objects.values_list("id", "to_id")),
+            [("ticket-ok", other.pk)],
+        )
+
+    @patch("notifications.helper._build_push_client")
+    def test_dedup_and_logging_use_constant_queries(self, mock_build):
+        from notifications.helper import send_push_message
+
+        devices = [self.device] + [
+            NotificationDevice.objects.create(expo_token=f"ExponentPushToken[d{i}]")
+            for i in range(20)
+        ]
+        PushMessageLog.objects.create(
+            id="log-prior", to=devices[1], body="body", title="title", data={}
+        )
+        mock_build.return_value.publish_multiple.return_value = self._tickets(
+            *[f"ticket-{i}" for i in range(len(devices) - 1)]
+        )
+
+        # one dedup query + one bulk insert, however many devices
+        with self.assertNumQueries(2):
+            send_push_message(devices, "title", "body")
+
+        [sent] = mock_build.return_value.publish_multiple.call_args.args
+        self.assertEqual(len(sent), len(devices) - 1)
+        self.assertNotIn(devices[1].expo_token, {m.to for m in sent})
+        self.assertEqual(PushMessageLog.objects.count(), len(devices))
+
     @patch("notifications.helper.time.sleep")
     @patch("notifications.helper.send_push_message")
     def test_send_push_message_delayed_calls_send_then_sleeps(
@@ -1015,7 +1105,9 @@ class SendPushMessageTest(TestCase):
         mock_send.assert_called_once_with(
             [self.device], "t", "b", {"url": "x"}, image=None, channel_id=None
         )
-        mock_sleep.assert_called_once_with(15)
+        from notifications.helper import PUSH_BATCH_PAUSE_SECONDS
+
+        mock_sleep.assert_called_once_with(PUSH_BATCH_PAUSE_SECONDS)
 
     @patch.dict(os.environ, {"EXPO_PUSH_ACCESS_TOKEN": "test-expo-token"})  # nosec
     def test_build_push_client_with_token(self):
@@ -1056,7 +1148,7 @@ class SendPushMessageTest(TestCase):
         with self.assertRaises(ReqConnectionError):
             send_push_message([self.device], "title", "body3")
 
-    @patch("notifications.helper.PushMessageLog.objects.create")
+    @patch("notifications.helper.PushMessageLog.objects.bulk_create")
     @patch("notifications.helper._build_push_client")
     def test_send_push_message_passes_image_to_push_message(
         self, mock_build, mock_log_create
@@ -1077,7 +1169,7 @@ class SendPushMessageTest(TestCase):
             {"image": "https://example.com/img.jpg"},
         )
 
-    @patch("notifications.helper.PushMessageLog.objects.create")
+    @patch("notifications.helper.PushMessageLog.objects.bulk_create")
     @patch("notifications.helper._build_push_client")
     def test_send_push_message_log_keeps_canonical_image_over_extra(
         self, mock_build, mock_log_create
@@ -1096,11 +1188,11 @@ class SendPushMessageTest(TestCase):
             image="canonical",
         )
 
-        data = mock_log_create.call_args.kwargs["data"]
+        data = mock_log_create.call_args.args[0][0].data
         self.assertEqual(data["image"], "canonical")
         self.assertEqual(data["url"], "https://example.com/a")
 
-    @patch("notifications.helper.PushMessageLog.objects.create")
+    @patch("notifications.helper.PushMessageLog.objects.bulk_create")
     @patch("notifications.helper._build_push_client")
     def test_send_push_message_passes_channel_id_to_push_message(
         self, mock_build, mock_log_create

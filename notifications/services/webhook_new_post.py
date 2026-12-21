@@ -15,6 +15,7 @@ from django_q.tasks import (  # type: ignore[reportMissingTypeStubs]
     queue_size,
 )
 
+from notifications.helper import PUSH_BATCH_SIZE
 from notifications.models import NotificationDevice
 
 logger = logging.getLogger(__name__)
@@ -189,7 +190,7 @@ def webhook_new_post(request: HttpRequest):
         qs = qs.filter(notification_new_post=True)
         channel_id = "new_post"
     logger.debug("Queue size: %s", queue_size())
-    paginator = Paginator(qs, 100)
+    paginator = Paginator(qs, PUSH_BATCH_SIZE)
     for page in paginator.page_range:
         devices = paginator.page(page).object_list
         try:
