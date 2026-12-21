@@ -1372,3 +1372,72 @@ class NotificationDeviceAdminTest(TestCase):
         self.client.logout()
         response = self.client.get("/admin/notifications/notificationdevice/")
         self.assertEqual(response.status_code, 302)
+
+
+class PushMessageLogAdminTest(TestCase):
+    URL = "/admin/notifications/pushmessagelog/"
+
+    def setUp(self):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        self.user = User.objects.create_superuser(
+            username="admin",
+            password="pw",  # nosec
+        )
+        self.client.force_login(self.user)
+        devices = [
+            NotificationDevice.objects.create(expo_token=f"ExponentPushToken[log{i}]")
+            for i in range(3)
+        ]
+        for i, device in enumerate(devices):
+            PushMessageLog.objects.create(
+                id=f"fc-{i}",
+                to=device,
+                title="Volksverpetzer | Faktencheck",
+                body="Recent headline",
+                data={},
+                checked=i == 0,
+            )
+        PushMessageLog.objects.create(
+            id="old-0",
+            to=devices[0],
+            title="Volksverpetzer | Beitrag",
+            body="Old headline",
+            data={},
+        )
+        # auto_now_add ignores a passed date, so move the old row afterwards.
+        PushMessageLog.objects.filter(id="old-0").update(
+            date=timezone.now() - timedelta(days=40)
+        )
+
+    def test_summary_counts_devices_per_push(self):
+        response = self.client.get(self.URL)
+        self.assertEqual(response.status_code, 200)
+        summary = response.context["push_summary"]
+        self.assertEqual(len(summary), 1)
+        [push] = summary
+        self.assertEqual(push["body"], "Recent headline")
+        self.assertEqual(push["devices"], 3)
+        self.assertEqual(push["checked"], 1)
+        self.assertContains(response, 'id="push-summary"')
+
+    def test_summary_leaves_out_old_pushes_but_list_shows_them(self):
+        response = self.client.get(self.URL)
+        self.assertNotIn(
+            "Old headline", [p["body"] for p in response.context["push_summary"]]
+        )
+        response = self.client.get(self.URL, {"q": "Old headline"})
+        self.assertContains(response, "ExponentPushToken[log0]")
+
+    def test_admin_is_view_only(self):
+        self.assertEqual(self.client.get(f"{self.URL}add/").status_code, 403)
+        self.assertEqual(self.client.get(f"{self.URL}fc-0/delete/").status_code, 403)
+        response = self.client.get(f"{self.URL}fc-0/change/")
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, 'name="_save"')
+
+    def test_changelist_requires_login(self):
+        self.client.logout()
+        self.assertEqual(self.client.get(self.URL).status_code, 302)
