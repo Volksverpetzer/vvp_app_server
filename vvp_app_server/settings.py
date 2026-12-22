@@ -215,6 +215,9 @@ CACHES = {
         "BACKEND": "django.core.cache.backends.db.DatabaseCache",
         "LOCATION": "cache_table",
         "TIMEOUT": 60 * 60 * 24 * 7,  # 7 days
+        # Beyond Django's default of 300, entries are dropped before they
+        # expire; over 1,000 different counts were requested within 3 hours.
+        "OPTIONS": {"MAX_ENTRIES": 20000},
     },
 }
 

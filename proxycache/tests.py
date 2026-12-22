@@ -10,6 +10,7 @@ from django.db import IntegrityError, transaction
 
 from django.test import Client, RequestFactory, TestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone
 
 from proxycache.helper import (
     fully_unquote,
@@ -1284,7 +1285,112 @@ class PlausibleFailureTest(TestCase):
         self.assertEqual(mock_post.call_count, 2)
 
 
+class CachedCountsTest(TestCase):
+    """Counts come from the cache while fresh, and outlive a Plausible outage.
+
+    Uses the real two-layer cache; only the HTTP calls are mocked.
+    """
+
+    HOUR = 60 * 60
+
+    def setUp(self):
+        self.client = Client()
+        self._clear_caches()
+        self.addCleanup(self._clear_caches)
+        reset_plausible_cooldown()
+        self.addCleanup(reset_plausible_cooldown)
+        post = patch("proxycache.services.analytics.requests.post")
+        self.plausible = post.start()
+        self.addCleanup(post.stop)
+        # Age of the post in WordPress, which decides how long /stats/ is fresh.
+        delta = patch("proxycache.services.analytics.get_delta", return_value=0)
+        self.get_delta = delta.start()
+        self.addCleanup(delta.stop)
+
+    @staticmethod
+    def _clear_caches():
+        from django.core.cache import caches
+
+        caches["default"].clear()
+        caches["persistent"].clear()
+
+    def _plausible_answers(self, value):
+        self.plausible.return_value = MagicMock(
+            status_code=200, json=lambda: {"results": [{"metrics": [value]}]}
+        )
+
+    def _plausible_refuses(self):
+        self.plausible.return_value = MagicMock(
+            status_code=429, headers={}, text="limit is 600 per hour"
+        )
+
+    def _get(self, name, age=0):
+        """GET a count as if the request had been made `age` seconds ago."""
+        past = time.time() - age
+        past_dt = timezone.now() - timedelta(seconds=age)
+        with (
+            patch("time.time", return_value=past),
+            patch("django.utils.timezone.now", return_value=past_dt),
+        ):
+            return self.client.get(reverse(name, args=["analyse/foo"]))
+
+    def _assert_fresh_for(self, name, seconds):
+        self._plausible_answers(3)
+        self._get(name, age=seconds - 60)
+        self._plausible_answers(4)
+        self.assertEqual(list(self._get(name).json().values()), [3])
+        self.assertEqual(self.plausible.call_count, 1)
+
+    def _assert_refreshed_after(self, name, seconds):
+        self._plausible_answers(3)
+        self._get(name, age=seconds + 60)
+        self._plausible_answers(4)
+        self.assertEqual(list(self._get(name).json().values()), [4])
+
+    def test_favs_are_served_from_cache_for_an_hour(self):
+        self._assert_fresh_for("favs", self.HOUR)
+
+    def test_favs_are_refreshed_after_an_hour(self):
+        self._assert_refreshed_after("favs", self.HOUR)
+
+    def test_stats_are_served_from_cache_for_half_an_hour(self):
+        self._assert_fresh_for("stats", self.HOUR // 2)
+
+    def test_stats_are_refreshed_after_half_an_hour(self):
+        self._assert_refreshed_after("stats", self.HOUR // 2)
+
+    def test_stats_of_older_posts_stay_fresh_longer(self):
+        self.get_delta.return_value = 2 * self.HOUR
+        self._assert_fresh_for("stats", 2 * self.HOUR + self.HOUR // 2)
+
+    def test_stats_of_very_old_posts_are_refreshed_daily(self):
+        self.get_delta.return_value = 7 * 24 * self.HOUR
+        self._assert_refreshed_after("stats", 24 * self.HOUR)
+
+    def test_old_counts_are_served_while_plausible_refuses(self):
+        for name in ("favs", "stats", "shares"):
+            with self.subTest(name):
+                reset_plausible_cooldown()
+                self._plausible_answers(3)
+                self._get(name, age=6 * 24 * self.HOUR)
+                self._plausible_refuses()
+                with self.assertLogs("proxycache.services.analytics", "WARNING"):
+                    response = self._get(name)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(list(response.json().values()), [3])
+
+
 class CacheUtilsTest(TestCase):
+    def test_persistent_cache_keeps_more_than_django_default_of_300(self):
+        from django.core.cache import caches
+
+        persistent = caches["persistent"]
+        persistent.clear()
+        self.addCleanup(persistent.clear)
+        for i in range(302):
+            persistent.set(f"count:{i:03}", i)
+        self.assertEqual(persistent.get("count:000"), 0)
+
     def test_cache_get_warms_memory_from_persistent(self):
         from django.core.cache import caches
         from vvp_app_server.cache_utils import cache_get

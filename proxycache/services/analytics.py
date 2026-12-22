@@ -31,6 +31,14 @@ _MAP_RENDER_LOCK = threading.Lock()
 SHORT_CACHE_TTL = 60 * 5  # 5 minutes
 LONG_CACHE_TTL = 60 * 60 * 24  # 1 day
 
+# Plausible allows 600 Stats API calls per hour, so counts are served from the
+# cache for this long before asking again. They are stored for much longer
+# (STALE_CACHE_TTL) to have a value to serve while Plausible refuses.
+FAVS_FRESH_FOR = 60 * 60  # 1 hour
+STATS_FRESH_FOR = 60 * 30  # 30 minutes, plus get_delta() for older posts
+STATS_MAX_FRESH_FOR = 60 * 60 * 24  # 1 day
+STALE_CACHE_TTL = 60 * 60 * 24 * 7  # 7 days
+
 DEFAULT_SITE = "volksverpetzer.de"
 
 PLAUSIBLE_QUERY_URL = "https://plausible.io/api/v2/query"
@@ -169,6 +177,14 @@ def _fetched_at(entry: Optional[dict]) -> Optional[datetime]:
     return ts
 
 
+def _is_fresh(entry: Optional[dict], fresh_for: float) -> bool:
+    """Whether a cache entry is recent enough to skip asking Plausible."""
+    fetched_at = _fetched_at(entry)
+    if fetched_at is None:
+        return False
+    return (timezone.now() - fetched_at).total_seconds() < fresh_for
+
+
 # Population data for German states
 REGION_MAPPING = {
     "NW": {"name": "Nordrh.-Westf.", "population": 17933000},
@@ -248,9 +264,8 @@ def shares(request: HttpRequest, path: Optional[str] = None) -> HttpResponse:
     cache_key = "analytics:shares:" + request.get_full_path()
     entry = cache_get(cache_key)
     cached_data = entry.get("data") if entry else None
-    fetched_at = _fetched_at(entry)
     # serve cache if fresh
-    if fetched_at and (timezone.now() - fetched_at).total_seconds() < SHORT_CACHE_TTL:
+    if _is_fresh(entry, SHORT_CACHE_TTL):
         return JsonResponse(cached_data)
     # live fetch
     payload = {
@@ -266,17 +281,12 @@ def shares(request: HttpRequest, path: Optional[str] = None) -> HttpResponse:
         data = _plausible_query(payload).get("results", [])
         result = {"events": data[0]["metrics"][0] if data else 0}
         cache_set(
-            cache_key, {"data": result, "fetched_at": timezone.now()}, SHORT_CACHE_TTL
+            cache_key, {"data": result, "fetched_at": timezone.now()}, STALE_CACHE_TTL
         )
         return JsonResponse(result)
     except Exception as e:
         _log_failure("shares", e)
         if cached_data is not None:
-            cache_set(
-                cache_key,
-                {"data": cached_data, "fetched_at": fetched_at},
-                LONG_CACHE_TTL,
-            )
             return JsonResponse(cached_data)
         return HttpResponse(status=502)
 
@@ -511,7 +521,7 @@ def get_delta(page: str, site: str = DEFAULT_SITE):
 
 @require_http_methods(["GET"])
 def stats(request: HttpRequest, remaining: str) -> JsonResponse | HttpResponse:
-    """Endpoint /stats/<category>/<slug>/ with dynamic TTL"""
+    """Endpoint /stats/<category>/<slug>/, refreshed less often for older posts"""
     site, err = _resolve_site(request)
     if err:
         return err
@@ -519,6 +529,8 @@ def stats(request: HttpRequest, remaining: str) -> JsonResponse | HttpResponse:
     cache_key = "analytics:stats:" + request.get_full_path()
     entry = cache_get(cache_key)
     cached = entry.get("data") if entry else None
+    if entry and _is_fresh(entry, entry.get("fresh_for", STATS_FRESH_FOR)):
+        return JsonResponse(cached)
     payload = {
         "site_id": site,
         "metrics": ["events"],
@@ -533,12 +545,12 @@ def stats(request: HttpRequest, remaining: str) -> JsonResponse | HttpResponse:
         pageviews = results[0]["metrics"][0] if results else 0
         result = {"pageviews": pageviews}
         # Only after Plausible answered: it's a WordPress request, and the
-        # TTL is all it's needed for.
-        date_delta = get_delta(page, site)
+        # freshness is all it's needed for.
+        fresh_for = min(STATS_FRESH_FOR + get_delta(page, site), STATS_MAX_FRESH_FOR)
         cache_set(
             cache_key,
-            {"data": result, "fetched_at": timezone.now()},
-            60 * 30 + date_delta,
+            {"data": result, "fetched_at": timezone.now(), "fresh_for": fresh_for},
+            STALE_CACHE_TTL,
         )
         return JsonResponse(result)
     except Exception as e:
@@ -557,6 +569,8 @@ def faves(request: HttpRequest, remaining: str) -> JsonResponse | HttpResponse:
     cache_key = "analytics:faves:" + request.get_full_path()
     entry = cache_get(cache_key)
     cached = entry.get("data") if entry else None
+    if _is_fresh(entry, FAVS_FRESH_FOR):
+        return JsonResponse(cached)
     page = f"/{remaining}/"
     payload = {
         "site_id": site,
@@ -569,7 +583,7 @@ def faves(request: HttpRequest, remaining: str) -> JsonResponse | HttpResponse:
         events = results[0]["metrics"][0] if results else 0
         result = {"events": events}
         cache_set(
-            cache_key, {"data": result, "fetched_at": timezone.now()}, 60 * 60 * 24
+            cache_key, {"data": result, "fetched_at": timezone.now()}, STALE_CACHE_TTL
         )
         return JsonResponse(result)
     except Exception as e:
