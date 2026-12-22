@@ -31,6 +31,17 @@ _MAP_RENDER_LOCK = threading.Lock()
 SHORT_CACHE_TTL = 60 * 5  # 5 minutes
 LONG_CACHE_TTL = 60 * 60 * 24  # 1 day
 
+# Plausible allows 600 Stats API calls per hour, so counts are served from the
+# cache for this long before asking again. They are stored for much longer
+# (STALE_CACHE_TTL) to have a value to serve while Plausible refuses.
+FAVS_FRESH_FOR = 60 * 60  # 1 hour
+STATS_FRESH_FOR = 60 * 30  # 30 minutes, more for older posts
+STATS_NEW_POST_FRESH_FOR = 60 * 5  # 5 minutes, while counts still grow fast
+STATS_NEW_POST_AGE = 60 * 60 * 24  # 1 day
+STATS_MAX_FRESH_FOR = 60 * 60 * 24  # 1 day
+REGIONS_FRESH_FOR = 60 * 60  # 1 hour, like the map
+STALE_CACHE_TTL = 60 * 60 * 24 * 7  # 7 days
+
 DEFAULT_SITE = "volksverpetzer.de"
 
 PLAUSIBLE_QUERY_URL = "https://plausible.io/api/v2/query"
@@ -169,6 +180,24 @@ def _fetched_at(entry: Optional[dict]) -> Optional[datetime]:
     return ts
 
 
+def _count_cache_key(kind: str, site: str, path: str) -> str:
+    """Cache key of a page's count.
+
+    Built from the resolved site, not the query string: the app sends
+    `?site=volksverpetzer.de` and the website sends nothing, and both should
+    share one entry instead of asking Plausible twice.
+    """
+    return f"analytics:{kind}:{site}:{path}"
+
+
+def _is_fresh(entry: Optional[dict], fresh_for: float) -> bool:
+    """Whether a cache entry is recent enough to skip asking Plausible."""
+    fetched_at = _fetched_at(entry)
+    if fetched_at is None:
+        return False
+    return (timezone.now() - fetched_at).total_seconds() < fresh_for
+
+
 # Population data for German states
 REGION_MAPPING = {
     "NW": {"name": "Nordrh.-Westf.", "population": 17933000},
@@ -245,12 +274,11 @@ def shares(request: HttpRequest, path: Optional[str] = None) -> HttpResponse:
     site, err = _resolve_site(request)
     if err:
         return err
-    cache_key = "analytics:shares:" + request.get_full_path()
+    cache_key = _count_cache_key("shares", site, path or "")
     entry = cache_get(cache_key)
     cached_data = entry.get("data") if entry else None
-    fetched_at = _fetched_at(entry)
     # serve cache if fresh
-    if fetched_at and (timezone.now() - fetched_at).total_seconds() < SHORT_CACHE_TTL:
+    if _is_fresh(entry, SHORT_CACHE_TTL):
         return JsonResponse(cached_data)
     # live fetch
     payload = {
@@ -266,17 +294,12 @@ def shares(request: HttpRequest, path: Optional[str] = None) -> HttpResponse:
         data = _plausible_query(payload).get("results", [])
         result = {"events": data[0]["metrics"][0] if data else 0}
         cache_set(
-            cache_key, {"data": result, "fetched_at": timezone.now()}, SHORT_CACHE_TTL
+            cache_key, {"data": result, "fetched_at": timezone.now()}, STALE_CACHE_TTL
         )
         return JsonResponse(result)
     except Exception as e:
         _log_failure("shares", e)
         if cached_data is not None:
-            cache_set(
-                cache_key,
-                {"data": cached_data, "fetched_at": fetched_at},
-                LONG_CACHE_TTL,
-            )
             return JsonResponse(cached_data)
         return HttpResponse(status=502)
 
@@ -460,10 +483,11 @@ def script(request: HttpRequest, extension: str = "js") -> HttpResponse:
     return response
 
 
-def get_delta(page: str, site: str = DEFAULT_SITE):
+def get_post_age(page: str, site: str = DEFAULT_SITE) -> Optional[float]:
+    """Seconds since the post was published, or None if WordPress can't tell."""
     if site not in SITES:
-        logger.error("get_delta called with unknown site: %s", site)
-        return 0
+        logger.error("get_post_age called with unknown site: %s", site)
+        return None
     try:
         slug = page.strip("/").split("/")[-1]
         wp_base = SITES[site]["wp_base"]
@@ -478,12 +502,12 @@ def get_delta(page: str, site: str = DEFAULT_SITE):
                 f"WordPress API returned status code {wpresp.status_code} "
                 f"for slug {slug}"
             )
-            return 0
+            return None
 
         # Check if response content is not empty
         if not wpresp.text.strip():
             logger.warning(f"WordPress API returned empty response for slug {slug}")
-            return 0
+            return None
 
         # Now try to parse JSON with proper error handling
         try:
@@ -494,7 +518,7 @@ def get_delta(page: str, site: str = DEFAULT_SITE):
                 published = datetime.fromisoformat(date)
                 if published.tzinfo is None:
                     published = published.replace(tzinfo=dt_timezone.utc)
-                return int((time.time() - published.timestamp()) / 50)
+                return time.time() - published.timestamp()
             else:
                 logger.warning(
                     f"WordPress API returned empty data array for slug {slug}"
@@ -505,20 +529,31 @@ def get_delta(page: str, site: str = DEFAULT_SITE):
             )
             raise json_err
     except Exception as e:
-        logger.exception("Error in get_delta: %s", e)
-    return 0
+        logger.exception("Error in get_post_age: %s", e)
+    return None
+
+
+def _stats_fresh_for(post_age: Optional[float]) -> float:
+    """How long a view count is served from the cache, by the post's age."""
+    if post_age is None:
+        return STATS_FRESH_FOR
+    if post_age < STATS_NEW_POST_AGE:
+        return STATS_NEW_POST_FRESH_FOR
+    return min(STATS_FRESH_FOR + post_age / 50, STATS_MAX_FRESH_FOR)
 
 
 @require_http_methods(["GET"])
 def stats(request: HttpRequest, remaining: str) -> JsonResponse | HttpResponse:
-    """Endpoint /stats/<category>/<slug>/ with dynamic TTL"""
+    """Endpoint /stats/<category>/<slug>/, refreshed less often for older posts"""
     site, err = _resolve_site(request)
     if err:
         return err
     page = f"/{remaining}/"
-    cache_key = "analytics:stats:" + request.get_full_path()
+    cache_key = _count_cache_key("stats", site, page)
     entry = cache_get(cache_key)
     cached = entry.get("data") if entry else None
+    if entry and _is_fresh(entry, entry.get("fresh_for", STATS_FRESH_FOR)):
+        return JsonResponse(cached)
     payload = {
         "site_id": site,
         "metrics": ["events"],
@@ -533,12 +568,12 @@ def stats(request: HttpRequest, remaining: str) -> JsonResponse | HttpResponse:
         pageviews = results[0]["metrics"][0] if results else 0
         result = {"pageviews": pageviews}
         # Only after Plausible answered: it's a WordPress request, and the
-        # TTL is all it's needed for.
-        date_delta = get_delta(page, site)
+        # freshness is all it's needed for.
+        fresh_for = _stats_fresh_for(get_post_age(page, site))
         cache_set(
             cache_key,
-            {"data": result, "fetched_at": timezone.now()},
-            60 * 30 + date_delta,
+            {"data": result, "fetched_at": timezone.now(), "fresh_for": fresh_for},
+            STALE_CACHE_TTL,
         )
         return JsonResponse(result)
     except Exception as e:
@@ -554,10 +589,12 @@ def faves(request: HttpRequest, remaining: str) -> JsonResponse | HttpResponse:
     site, err = _resolve_site(request)
     if err:
         return err
-    cache_key = "analytics:faves:" + request.get_full_path()
+    page = f"/{remaining}/"
+    cache_key = _count_cache_key("faves", site, page)
     entry = cache_get(cache_key)
     cached = entry.get("data") if entry else None
-    page = f"/{remaining}/"
+    if _is_fresh(entry, FAVS_FRESH_FOR):
+        return JsonResponse(cached)
     payload = {
         "site_id": site,
         "metrics": ["events"],
@@ -569,7 +606,7 @@ def faves(request: HttpRequest, remaining: str) -> JsonResponse | HttpResponse:
         events = results[0]["metrics"][0] if results else 0
         result = {"events": events}
         cache_set(
-            cache_key, {"data": result, "fetched_at": timezone.now()}, 60 * 60 * 24
+            cache_key, {"data": result, "fetched_at": timezone.now()}, STALE_CACHE_TTL
         )
         return JsonResponse(result)
     except Exception as e:
@@ -577,6 +614,12 @@ def faves(request: HttpRequest, remaining: str) -> JsonResponse | HttpResponse:
         if cached is not None:
             return JsonResponse(cached)
         return HttpResponse(status=502)
+
+
+def _regions_response(csv: str) -> HttpResponse:
+    response = HttpResponse(csv, content_type="text/csv")
+    response["Content-Disposition"] = 'attachment; filename="region-stats.csv"'
+    return response
 
 
 @require_http_methods(["GET"])
@@ -589,20 +632,18 @@ def regions(request: HttpRequest) -> JsonResponse | HttpResponse:
     cache_key = f"analytics:regions:{metric}"
     entry = cache_get(cache_key)
     cached = entry.get("data") if entry else None
+    if cached is not None and _is_fresh(entry, REGIONS_FRESH_FOR):
+        return _regions_response(cached)
     try:
         result = convert_to_csv(_fetch_region_counts(metric))
         cache_set(
-            cache_key, {"data": result, "fetched_at": timezone.now()}, 60 * 60 * 24
+            cache_key, {"data": result, "fetched_at": timezone.now()}, STALE_CACHE_TTL
         )
-        response = HttpResponse(result, content_type="text/csv")
-        response["Content-Disposition"] = 'attachment; filename="region-stats.csv"'
-        return response
+        return _regions_response(result)
     except Exception as e:
         _log_failure("regions", e)
         if cached is not None:
-            response = HttpResponse(cached, content_type="text/csv")
-            response["Content-Disposition"] = 'attachment; filename="region-stats.csv"'
-            return response
+            return _regions_response(cached)
         return HttpResponse(status=502)
 
 
