@@ -1,3 +1,25 @@
+# [1.10.3](https://github.com/Volksverpetzer/vvp_app_server/compare/v1.10.2...v1.10.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* **Plausible counts** — favs, stats and regions are served from the cache instead of asking Plausible on every request ([#146](https://github.com/Volksverpetzer/vvp_app_server/pull/146)):
+  * `favs` and `regions` are refreshed after 1 h. `stats` are refreshed after 5 min for posts less than a day old, then after 30 min plus a fiftieth of the post's age, at most 1 day. `shares` stay at 5 min.
+  * All four are kept for 7 days and served while Plausible refuses. A count that was never stored still answers 502.
+  * App (`?site=volksverpetzer.de`) and website (no parameter) share one entry per page, and the database cache holds up to 20,000 entries instead of 300.
+  * Background: on 2026-12-22 the counts answered 502 because Plausible refused calls beyond 600 per hour.
+  * ⚠️ **Deploy:** the cache keys of `favs`, `stats` and `shares` change, so these counts start without stored values. Deploy in a quiet hour.
+* **Payments** — follow-ups from the failed donations of 2026-12-18 to 2026-12-20 ([#148](https://github.com/Volksverpetzer/vvp_app_server/pull/148)):
+  * If Stripe refuses, `/paymentIntent` logs one line (`Stripe payment intent failed: …`) and answers 502 instead of a 500 with a traceback.
+  * `web=true` no longer registers the Apple Pay domain before each payment; a failure there blocked the donation.
+  * Removed `createSubscription`, which had no route.
+
+
+### Chores
+
+* **Dependencies** — urllib3 2.8.1 (security release), stripe 17.2.0 (pins API version `2026-12-16.endive`), django-axes 9.1.1, ruff 0.17.8 and transitive updates ([#147](https://github.com/Volksverpetzer/vvp_app_server/pull/147))
+
+
 # [1.10.2](https://github.com/Volksverpetzer/vvp_app_server/compare/v1.10.1...v1.10.2) (2026-12-15)
 
 
