@@ -1,3 +1,24 @@
+# [1.11.0](https://github.com/Volksverpetzer/vvp_app_server/compare/v1.10.3...v1.11.0) (2026-12-23)
+
+
+### Features
+
+* **Push log in the admin** — `/admin/notifications/pushmessagelog/` lists the pushes of the last 30 days with the devices reached and how long sending took, and every message per device below. View only, in German time. Failed sends are not included ([#145](https://github.com/Volksverpetzer/vvp_app_server/pull/145))
+
+
+### Bug Fixes
+
+* **New-post pushes** — reliable, without doubles, and in roughly 15 minutes instead of over an hour for about 20,000 devices ([#144](https://github.com/Volksverpetzer/vvp_app_server/pull/144)):
+  * Temporary Expo errors (429, 5xx, timeouts, lost connections) are retried for about 8 minutes. After that the queue repeats the batch up to twice, about 40 minutes apart.
+  * Right before every attempt the devices are checked again, so nobody who already got the push gets it a second time and deleted devices are skipped.
+  * Each push carries an ID per article (`tag`, plus `collapseId` for iPhones), so a second copy replaces the first on the phone.
+  * Requests to Expo have a 30 s timeout. Before, a hanging request blocked the worker for up to 30 minutes.
+  * The webhook loads the device list once and retries queueing a batch, so no devices are skipped while scheduling.
+  * Queue settings: `max_attempts` is 3 instead of 1, and `bulk` is 1 instead of 10, so a container that shuts down holds up one batch instead of ten.
+  * Background: on 2026-12-22 Expo was unavailable for about five minutes and up to 1,400 devices never got the push.
+  * ⚠️ **Deploy:** not while a push is being sent. An interrupted batch is only repeated after about 40 minutes.
+
+
 # [1.10.3](https://github.com/Volksverpetzer/vvp_app_server/compare/v1.10.2...v1.10.3) (2026-12-22)
 
 

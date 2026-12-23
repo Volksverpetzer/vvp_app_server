@@ -3,12 +3,14 @@ import os
 import time
 from typing import Any
 from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import requests
 
 from django.contrib.auth.models import User
+from django.db import OperationalError
 from django.http import HttpRequest
-from django.test import Client, TestCase
+from django.test import Client, RequestFactory, TestCase, TransactionTestCase
 
 from .models import NotificationDevice, PushMessageLog
 
@@ -976,7 +978,7 @@ class SendPushMessageTest(TestCase):
             )
         mock_build.return_value.publish_multiple.assert_not_called()
 
-    @patch("notifications.helper.PushMessageLog.objects.create")
+    @patch("notifications.helper.PushMessageLog.objects.bulk_create")
     @patch("notifications.helper._build_push_client")
     def test_successful_send_creates_log(self, mock_build, mock_log_create):
         ticket = MagicMock()
@@ -989,6 +991,9 @@ class SendPushMessageTest(TestCase):
         send_push_message([self.device], "title", "body")
 
         mock_log_create.assert_called_once()
+        [log] = mock_log_create.call_args.args[0]
+        self.assertEqual(log.id, "ticket-1")
+        self.assertEqual(log.to, self.device)
 
     @patch("notifications.helper._build_push_client")
     def test_device_not_registered_deletes_device(self, mock_build):
@@ -1004,6 +1009,94 @@ class SendPushMessageTest(TestCase):
         send_push_message([self.device], "title", "new-body")
         self.assertFalse(NotificationDevice.objects.filter(pk=self.device.pk).exists())
 
+    def _tickets(self, *outcomes):
+        """One MagicMock ticket per outcome: an exception to raise from
+        validate_response, or a ticket id for a successful send."""
+        from exponent_server_sdk import PushTicket
+
+        tickets = []
+        for outcome in outcomes:
+            if isinstance(outcome, Exception):
+                ticket = MagicMock()
+                ticket.validate_response.side_effect = outcome
+            else:
+                ticket = PushTicket(
+                    push_message=None, status="ok", message="", details=None, id=outcome
+                )
+            tickets.append(ticket)
+        return tickets
+
+    @patch("notifications.helper._build_push_client")
+    def test_unregistered_device_does_not_stop_logging_the_rest(self, mock_build):
+        from exponent_server_sdk import DeviceNotRegisteredError
+        from notifications.helper import send_push_message
+
+        gone = NotificationDevice.objects.create(expo_token="ExponentPushToken[gone]")
+        after = NotificationDevice.objects.create(expo_token="ExponentPushToken[after]")
+        mock_build.return_value.publish_multiple.return_value = self._tickets(
+            "ticket-first",
+            DeviceNotRegisteredError(
+                MagicMock(
+                    errors=[], status="error", message="NotRegistered", details={}
+                )
+            ),
+            "ticket-after",
+        )
+
+        send_push_message([self.device, gone, after], "title", "body")
+
+        self.assertFalse(NotificationDevice.objects.filter(pk=gone.pk).exists())
+        self.assertEqual(
+            set(PushMessageLog.objects.values_list("id", "to_id")),
+            {("ticket-first", self.device.pk), ("ticket-after", after.pk)},
+        )
+
+    @patch("notifications.helper._build_push_client")
+    def test_ticket_error_is_logged_and_other_tickets_are_kept(self, mock_build):
+        from exponent_server_sdk import PushTicketError
+        from notifications.helper import send_push_message
+
+        other = NotificationDevice.objects.create(expo_token="ExponentPushToken[ok]")
+        push_response = MagicMock()
+        push_response._asdict.return_value = {"status": "error"}
+        mock_build.return_value.publish_multiple.return_value = self._tickets(
+            PushTicketError(push_response), "ticket-ok"
+        )
+
+        with self.assertLogs("notifications.helper", level="ERROR") as logs:
+            send_push_message([self.device, other], "title", "body")
+
+        self.assertIn("1 of 2 ticket(s) failed", "\n".join(logs.output))
+        self.assertEqual(
+            list(PushMessageLog.objects.values_list("id", "to_id")),
+            [("ticket-ok", other.pk)],
+        )
+
+    @patch("notifications.helper._build_push_client")
+    def test_dedup_and_logging_use_constant_queries(self, mock_build):
+        from notifications.helper import send_push_message
+
+        devices = [self.device] + [
+            NotificationDevice.objects.create(expo_token=f"ExponentPushToken[d{i}]")
+            for i in range(20)
+        ]
+        PushMessageLog.objects.create(
+            id="log-prior", to=devices[1], body="body", title="title", data={}
+        )
+        mock_build.return_value.publish_multiple.return_value = self._tickets(
+            *[f"ticket-{i}" for i in range(len(devices) - 1)]
+        )
+
+        # One dedup query, one re-check before the request and one bulk insert
+        # (plus its savepoint and release), however many devices.
+        with self.assertNumQueries(5):
+            send_push_message(devices, "title", "body")
+
+        [sent] = mock_build.return_value.publish_multiple.call_args.args
+        self.assertEqual(len(sent), len(devices) - 1)
+        self.assertNotIn(devices[1].expo_token, {m.to for m in sent})
+        self.assertEqual(PushMessageLog.objects.count(), len(devices))
+
     @patch("notifications.helper.time.sleep")
     @patch("notifications.helper.send_push_message")
     def test_send_push_message_delayed_calls_send_then_sleeps(
@@ -1015,7 +1108,9 @@ class SendPushMessageTest(TestCase):
         mock_send.assert_called_once_with(
             [self.device], "t", "b", {"url": "x"}, image=None, channel_id=None
         )
-        mock_sleep.assert_called_once_with(15)
+        from notifications.helper import PUSH_BATCH_PAUSE_SECONDS
+
+        mock_sleep.assert_called_once_with(PUSH_BATCH_PAUSE_SECONDS)
 
     @patch.dict(os.environ, {"EXPO_PUSH_ACCESS_TOKEN": "test-expo-token"})  # nosec
     def test_build_push_client_with_token(self):
@@ -1046,8 +1141,9 @@ class SendPushMessageTest(TestCase):
         with self.assertRaises(PushServerError):
             send_push_message([self.device], "title", "body2")
 
+    @patch("notifications.helper.time.sleep")
     @patch("notifications.helper._build_push_client")
-    def test_connection_error_is_reraised(self, mock_build):
+    def test_connection_error_is_reraised(self, mock_build, _sleep):
         from requests.exceptions import ConnectionError as ReqConnectionError
 
         mock_build.return_value.publish_multiple.side_effect = ReqConnectionError()
@@ -1056,7 +1152,7 @@ class SendPushMessageTest(TestCase):
         with self.assertRaises(ReqConnectionError):
             send_push_message([self.device], "title", "body3")
 
-    @patch("notifications.helper.PushMessageLog.objects.create")
+    @patch("notifications.helper.PushMessageLog.objects.bulk_create")
     @patch("notifications.helper._build_push_client")
     def test_send_push_message_passes_image_to_push_message(
         self, mock_build, mock_log_create
@@ -1077,7 +1173,7 @@ class SendPushMessageTest(TestCase):
             {"image": "https://example.com/img.jpg"},
         )
 
-    @patch("notifications.helper.PushMessageLog.objects.create")
+    @patch("notifications.helper.PushMessageLog.objects.bulk_create")
     @patch("notifications.helper._build_push_client")
     def test_send_push_message_log_keeps_canonical_image_over_extra(
         self, mock_build, mock_log_create
@@ -1096,11 +1192,11 @@ class SendPushMessageTest(TestCase):
             image="canonical",
         )
 
-        data = mock_log_create.call_args.kwargs["data"]
+        data = mock_log_create.call_args.args[0][0].data
         self.assertEqual(data["image"], "canonical")
         self.assertEqual(data["url"], "https://example.com/a")
 
-    @patch("notifications.helper.PushMessageLog.objects.create")
+    @patch("notifications.helper.PushMessageLog.objects.bulk_create")
     @patch("notifications.helper._build_push_client")
     def test_send_push_message_passes_channel_id_to_push_message(
         self, mock_build, mock_log_create
@@ -1115,6 +1211,316 @@ class SendPushMessageTest(TestCase):
 
         [sent_message] = mock_build.return_value.publish_multiple.call_args.args[0]
         self.assertEqual(sent_message.get_payload()["channelId"], "new_post")
+
+
+class FakeExpoSession:
+    """Stands in for requests.Session: accepts every push, except where
+    `failures` scripts a status code, an exception or a (status, JSON) pair
+    for the n-th request (0-based)."""
+
+    def __init__(self, failures=None, always=None):
+        self.failures = failures or {}
+        self.always = always
+        self.requests: list[list[str]] = []
+        self.payloads: list[list[dict]] = []
+        self.on_post = None
+
+    def post(self, url, data=None, timeout=None):
+        number = len(self.requests)
+        tokens = [message["to"] for message in json.loads(data)]
+        self.requests.append(tokens)
+        self.payloads.append(json.loads(data))
+        if self.on_post:
+            self.on_post()
+        failure = self.failures.get(number, self.always)
+        if isinstance(failure, Exception):
+            raise failure
+        response = requests.Response()
+        response.url = url
+        if failure is None:
+            response.status_code = 200
+            payload = {
+                "data": [
+                    {"status": "ok", "id": f"{id(self)}-{number}-{t}"} for t in tokens
+                ]
+            }
+            response._content = json.dumps(payload).encode()
+        elif isinstance(failure, tuple):
+            response.status_code = failure[0]
+            response._content = json.dumps(failure[1]).encode()
+        else:
+            response.status_code = failure
+            response._content = b"Service Unavailable"
+        return response
+
+
+class SendPushMessageRetryTest(TestCase):
+    """Runs against the real Expo SDK client with a fake HTTP session."""
+
+    def setUp(self):
+        self.devices = NotificationDevice.objects.bulk_create(
+            NotificationDevice(expo_token=f"ExponentPushToken[{i}]") for i in range(250)
+        )
+        sleep = patch("notifications.helper.time.sleep")
+        self.sleep = sleep.start()
+        self.addCleanup(sleep.stop)
+
+    def _send(self, session, devices=None):
+        from exponent_server_sdk import PushClient
+        from notifications.helper import send_push_message
+
+        with patch(
+            "notifications.helper._build_push_client",
+            return_value=PushClient(session=session),
+        ):
+            send_push_message(devices or self.devices, "title", "body")
+
+    def test_timeouts_are_retried(self):
+        session = FakeExpoSession({0: requests.exceptions.ReadTimeout()})
+        self._send(session, self.devices[:3])
+        self.assertEqual(len(session.requests), 2)
+        self.assertEqual(self._logged(), self._tokens(0, 3))
+
+    def test_requests_to_expo_have_a_timeout(self):
+        from notifications.helper import _build_push_client
+
+        for env in ({}, {"EXPO_PUSH_ACCESS_TOKEN": "test-expo-token"}):  # nosec
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                self.assertEqual(_build_push_client().timeout, 30)
+
+    def test_retry_skips_devices_another_worker_notified_meanwhile(self):
+        first, other = FakeExpoSession({0: 503}), FakeExpoSession()
+        self.sleep.side_effect = lambda _: self._send(other, self.devices[:2])
+
+        self._send(first, self.devices[:3])
+
+        self.assertEqual(set(other.requests[0]), self._tokens(0, 2))
+        self.assertEqual(set(first.requests[1]), self._tokens(2, 3))
+        self.assertEqual(self._logged(), self._tokens(0, 3))
+
+    def test_devices_deleted_after_scheduling_are_skipped(self):
+        NotificationDevice.objects.filter(pk=self.devices[5].pk).delete()
+        session = FakeExpoSession()
+
+        self._send(session)
+
+        expected = self._tokens(0, 250) - self._tokens(5, 6)
+        self.assertEqual(set(sum(session.requests, [])), expected)
+        self.assertEqual(self._logged(), expected)
+
+    def test_copies_of_an_article_push_replace_each_other(self):
+        from exponent_server_sdk import PushClient
+        from notifications.helper import send_push_message
+
+        session = FakeExpoSession()
+        with patch(
+            "notifications.helper._build_push_client",
+            return_value=PushClient(session=session),
+        ):
+            for body, url in (
+                ("Title", "https://a.de/1/"),
+                ("Edited title", "https://a.de/1/"),
+                ("Other", "https://a.de/2/"),
+            ):
+                send_push_message(self.devices[:1], "t", body, {"url": url})
+
+        first, edited, other = (m[0] for m in session.payloads)
+        self.assertEqual(first["tag"], edited["tag"])
+        self.assertNotEqual(first["tag"], other["tag"])
+
+    def test_only_iphones_get_a_collapse_id(self):
+        for device, platform in zip(self.devices, ("ios", "android", "")):
+            device.platform = platform
+            device.save()
+        session = FakeExpoSession()
+
+        self._send(session, self.devices[:3])
+
+        ios, android, unknown = session.payloads[0]
+        self.assertEqual(ios["collapseId"], ios["tag"])
+        # APNs rejects collapse IDs above 64 bytes
+        self.assertLessEqual(len(ios["collapseId"].encode()), 64)
+        for payload in (android, unknown):
+            self.assertNotIn("collapseId", payload)
+            self.assertEqual(payload["tag"], ios["tag"])
+
+    def test_long_texts_are_cut_to_what_the_log_can_store(self):
+        from exponent_server_sdk import PushClient
+        from notifications.helper import send_push_message
+
+        session = FakeExpoSession()
+        with patch(
+            "notifications.helper._build_push_client",
+            return_value=PushClient(session=session),
+        ):
+            for _ in range(2):
+                send_push_message(self.devices[:1], "t" * 300, "b" * 300)
+
+        self.assertEqual(len(session.requests), 1)
+        [log] = PushMessageLog.objects.all()
+        self.assertEqual((len(log.title), len(log.body)), (256, 256))
+
+    def test_queue_repeats_failed_batches_and_hands_out_one_at_a_time(self):
+        from django.conf import settings
+
+        self.assertEqual(settings.Q_CLUSTER["max_attempts"], 3)
+        self.assertEqual(settings.Q_CLUSTER["bulk"], 1)
+
+    def _logged(self):
+        return set(PushMessageLog.objects.values_list("to__expo_token", flat=True))
+
+    def _tokens(self, start, stop):
+        return {d.expo_token for d in self.devices[start:stop]}
+
+    def test_retry_repeats_only_the_failed_request(self):
+        session = FakeExpoSession({1: 503})
+
+        self._send(session)
+
+        self.assertEqual([len(r) for r in session.requests], [100, 100, 100, 50])
+        self.assertEqual(session.requests[1], session.requests[2])
+        self.assertEqual(self._logged(), self._tokens(0, 250))
+        self.assertEqual(self.sleep.call_count, 1)
+
+    def test_temporary_errors_are_retried(self):
+        rate_limited = (429, {"errors": [{"code": "TOO_MANY_REQUESTS"}]})
+        dropped = requests.exceptions.ConnectionError()
+        for failure in (500, 502, 504, rate_limited, dropped):
+            with self.subTest(failure=failure):
+                PushMessageLog.objects.all().delete()
+                session = FakeExpoSession({0: failure})
+                self._send(session, self.devices[:3])
+                self.assertEqual(len(session.requests), 2)
+                self.assertEqual(self._logged(), self._tokens(0, 3))
+
+    def test_permanent_error_is_not_retried_and_other_requests_still_go_out(self):
+        from exponent_server_sdk import PushServerError
+
+        session = FakeExpoSession({1: (400, {"errors": [{"code": "API_ERROR"}]})})
+
+        with self.assertRaises(PushServerError):
+            self._send(session)
+
+        self.assertEqual(len(session.requests), 3)
+        self.assertEqual(self._logged(), self._tokens(0, 100) | self._tokens(200, 250))
+        self.sleep.assert_not_called()
+
+    def test_retries_share_one_budget_per_batch(self):
+        from notifications.helper import PUSH_RETRY_DELAYS_SECONDS
+
+        session = FakeExpoSession(always=503)
+
+        with self.assertRaises(requests.exceptions.HTTPError):
+            self._send(session)
+
+        waited = [call.args[0] for call in self.sleep.call_args_list]
+        self.assertEqual(waited, list(PUSH_RETRY_DELAYS_SECONDS))
+        # 3 requests plus the retries; all three were tried at least once
+        self.assertEqual(len(session.requests), 3 + len(waited))
+        self.assertEqual(self._logged(), set())
+
+    def test_retry_waits_fit_into_the_task_timeout(self):
+        from django.conf import settings
+        from notifications.helper import PUSH_RETRY_DELAYS_SECONDS
+
+        # Outlasts the 5-minute Expo outage of 2026-12-22, and leaves the
+        # worker more than half of its time limit for the sending itself.
+        self.assertGreater(sum(PUSH_RETRY_DELAYS_SECONDS), 300)
+        self.assertLess(
+            sum(PUSH_RETRY_DELAYS_SECONDS), settings.Q_CLUSTER["timeout"] / 2
+        )
+
+
+class PushDeviceDeletedTest(TransactionTestCase):
+    """TransactionTestCase, because foreign keys are only checked on commit."""
+
+    def setUp(self):
+        self.devices = NotificationDevice.objects.bulk_create(
+            NotificationDevice(expo_token=f"ExponentPushToken[{i}]") for i in range(3)
+        )
+
+    def test_device_deleted_during_the_request_keeps_the_other_logs(self):
+        from exponent_server_sdk import PushClient
+        from notifications.helper import send_push_message
+
+        gone = self.devices[1]
+        session = FakeExpoSession()
+        session.on_post = NotificationDevice.objects.filter(pk=gone.pk).delete
+        with patch(
+            "notifications.helper._build_push_client",
+            return_value=PushClient(session=session),
+        ):
+            send_push_message(self.devices, "title", "body")
+
+        self.assertEqual(
+            set(PushMessageLog.objects.values_list("to_id", flat=True)),
+            {self.devices[0].pk, self.devices[2].pk},
+        )
+
+    def _webhook(self, async_task):
+        """Fire the new-post webhook with one device per batch."""
+        from notifications.services.webhook_new_post import webhook_new_post
+
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(
+            [{"title": {"rendered": "T"}, "link": "https://volksverpetzer.de/a/b/"}]
+        ).encode()
+        module = "notifications.services.webhook_new_post"
+        with (
+            patch.dict(os.environ, {"NOTIFICATION_BEARER": "abcd"}),
+            patch(f"{module}.PUSH_BATCH_SIZE", 1),
+            patch(f"{module}.time.sleep"),
+            patch(f"{module}.requests.get", return_value=response),
+            patch(f"{module}.async_task", side_effect=async_task),
+        ):
+            return webhook_new_post(
+                RequestFactory().post(
+                    "/",
+                    data=json.dumps({"post": {"post_name": "b"}}),
+                    content_type="application/json",
+                    HTTP_AUTHORIZATION="Bearer abcd",
+                )
+            )
+
+    def test_scheduling_a_batch_is_retried(self):
+        scheduled, failures = [], [OperationalError("blip"), OperationalError("blip")]
+
+        def schedule(_name, devices, *_args, **_kwargs):
+            if len(scheduled) == 1 and failures:
+                raise failures.pop()
+            scheduled.extend(d.pk for d in devices)
+
+        self._webhook(schedule)
+
+        self.assertEqual(scheduled, [d.pk for d in self.devices])
+
+    def test_a_batch_that_cannot_be_scheduled_does_not_stop_the_others(self):
+        scheduled = []
+
+        def schedule(_name, devices, *_args, **_kwargs):
+            if devices[0].pk == self.devices[1].pk:
+                raise OperationalError("down")
+            scheduled.extend(d.pk for d in devices)
+
+        with self.assertLogs(
+            "notifications.services.webhook_new_post", level="ERROR"
+        ) as logs:
+            self._webhook(schedule)
+
+        self.assertEqual(scheduled, [self.devices[0].pk, self.devices[2].pk])
+        self.assertIn("1 device(s) will not get this push", "\n".join(logs.output))
+
+    def test_deletions_while_scheduling_skip_no_other_device(self):
+        scheduled = []
+
+        def schedule(_name, devices, *_args, **_kwargs):
+            scheduled.extend(d.pk for d in devices)
+            NotificationDevice.objects.filter(pk=self.devices[0].pk).delete()
+
+        self._webhook(schedule)
+
+        self.assertEqual(scheduled, [d.pk for d in self.devices])
 
 
 class ImagePushMessageTest(TestCase):
@@ -1372,3 +1778,92 @@ class NotificationDeviceAdminTest(TestCase):
         self.client.logout()
         response = self.client.get("/admin/notifications/notificationdevice/")
         self.assertEqual(response.status_code, 302)
+
+
+class PushMessageLogAdminTest(TestCase):
+    URL = "/admin/notifications/pushmessagelog/"
+
+    def setUp(self):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        self.user = User.objects.create_superuser(
+            username="admin",
+            password="pw",  # nosec
+        )
+        self.client.force_login(self.user)
+        devices = [
+            NotificationDevice.objects.create(expo_token=f"ExponentPushToken[log{i}]")
+            for i in range(3)
+        ]
+        for i, device in enumerate(devices):
+            PushMessageLog.objects.create(
+                id=f"fc-{i}",
+                to=device,
+                title="Volksverpetzer | Faktencheck",
+                body="Recent headline",
+                data={},
+                checked=i == 0,
+            )
+        PushMessageLog.objects.create(
+            id="old-0",
+            to=devices[0],
+            title="Volksverpetzer | Beitrag",
+            body="Old headline",
+            data={},
+        )
+        # auto_now_add ignores a passed date, so move the old row afterwards.
+        PushMessageLog.objects.filter(id="old-0").update(
+            date=timezone.now() - timedelta(days=40)
+        )
+
+    def test_summary_counts_devices_per_push(self):
+        response = self.client.get(self.URL)
+        self.assertEqual(response.status_code, 200)
+        summary = response.context["push_summary"]
+        self.assertEqual(len(summary), 1)
+        [push] = summary
+        self.assertEqual(push["body"], "Recent headline")
+        self.assertEqual(push["devices"], 3)
+        self.assertEqual(push["checked"], 1)
+        self.assertContains(response, 'id="push-summary"')
+
+    def test_times_are_german(self):
+        from datetime import datetime, timedelta
+        from datetime import timezone as dt_timezone
+
+        from django.utils import timezone
+
+        # 23:30 UTC the day before yesterday is already the next day in Germany.
+        sent = (timezone.now() - timedelta(days=2)).astimezone(dt_timezone.utc)
+        sent = datetime(sent.year, sent.month, sent.day, 23, 30, tzinfo=dt_timezone.utc)
+        PushMessageLog.objects.filter(id__startswith="fc-").update(date=sent)
+        german = sent.astimezone(ZoneInfo("Europe/Berlin")).strftime("%d.%m.%Y %H:%M")
+
+        response = self.client.get(self.URL)
+
+        # once in the summary, once per device in the list
+        self.assertContains(response, german, count=4)
+
+    def test_page_says_that_failures_are_not_included(self):
+        self.assertContains(self.client.get(self.URL), "giving up on")
+
+    def test_summary_leaves_out_old_pushes_but_list_shows_them(self):
+        response = self.client.get(self.URL)
+        self.assertNotIn(
+            "Old headline", [p["body"] for p in response.context["push_summary"]]
+        )
+        response = self.client.get(self.URL, {"q": "Old headline"})
+        self.assertContains(response, "ExponentPushToken[log0]")
+
+    def test_admin_is_view_only(self):
+        self.assertEqual(self.client.get(f"{self.URL}add/").status_code, 403)
+        self.assertEqual(self.client.get(f"{self.URL}fc-0/delete/").status_code, 403)
+        response = self.client.get(f"{self.URL}fc-0/change/")
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, 'name="_save"')
+
+    def test_changelist_requires_login(self):
+        self.client.logout()
+        self.assertEqual(self.client.get(self.URL).status_code, 302)
