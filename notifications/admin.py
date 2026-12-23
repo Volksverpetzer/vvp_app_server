@@ -1,4 +1,5 @@
 from datetime import timedelta
+from zoneinfo import ZoneInfo
 
 from django.contrib import admin
 from django.db.models import Count, Max, Min, Q
@@ -68,6 +69,8 @@ class NotificationDeviceAdmin(admin.ModelAdmin):
 # so the GROUP BY stays cheap on a table that grows by ~20k rows per push.
 PUSH_SUMMARY_DAYS = 30
 PUSH_SUMMARY_LIMIT = 50
+# The server runs in UTC, the editors publish in German time.
+GERMAN_TIME = ZoneInfo("Europe/Berlin")
 
 
 def push_summary(since):
@@ -96,14 +99,19 @@ class PushMessageLogAdmin(admin.ModelAdmin):
     devices each push reached and how long sending took."""
 
     change_list_template = "admin/notifications/pushmessagelog/change_list.html"
-    list_display = ("date", "title", "body", "to", "checked")
+    list_display = ("sent_at", "title", "body", "to", "checked")
     list_filter = ("title", "checked")
     search_fields = ("body", "to__expo_token")
     date_hierarchy = "date"
     ordering = ("-date",)
     list_select_related = ("to",)
-    # COUNT(*) over the whole table on every page load is slow and not needed.
+    # Saves the extra COUNT(*) for "x of y" on filtered pages. The paginator still
+    # counts the listed rows on every load.
     show_full_result_count = False
+
+    @admin.display(description="Sent (German time)", ordering="date")
+    def sent_at(self, obj):
+        return obj.date.astimezone(GERMAN_TIME).strftime("%d.%m.%Y %H:%M:%S")
 
     def changelist_view(self, request, extra_context=None):
         since = timezone.now() - timedelta(days=PUSH_SUMMARY_DAYS)

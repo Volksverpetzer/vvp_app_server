@@ -3,6 +3,7 @@ import os
 import time
 from typing import Any
 from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -1827,6 +1828,26 @@ class PushMessageLogAdminTest(TestCase):
         self.assertEqual(push["devices"], 3)
         self.assertEqual(push["checked"], 1)
         self.assertContains(response, 'id="push-summary"')
+
+    def test_times_are_german(self):
+        from datetime import datetime, timedelta
+        from datetime import timezone as dt_timezone
+
+        from django.utils import timezone
+
+        # 23:30 UTC the day before yesterday is already the next day in Germany.
+        sent = (timezone.now() - timedelta(days=2)).astimezone(dt_timezone.utc)
+        sent = datetime(sent.year, sent.month, sent.day, 23, 30, tzinfo=dt_timezone.utc)
+        PushMessageLog.objects.filter(id__startswith="fc-").update(date=sent)
+        german = sent.astimezone(ZoneInfo("Europe/Berlin")).strftime("%d.%m.%Y %H:%M")
+
+        response = self.client.get(self.URL)
+
+        # once in the summary, once per device in the list
+        self.assertContains(response, german, count=4)
+
+    def test_page_says_that_failures_are_not_included(self):
+        self.assertContains(self.client.get(self.URL), "giving up on")
 
     def test_summary_leaves_out_old_pushes_but_list_shows_them(self):
         response = self.client.get(self.URL)
