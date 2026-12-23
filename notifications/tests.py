@@ -8,7 +8,7 @@ import requests
 
 from django.contrib.auth.models import User
 from django.http import HttpRequest
-from django.test import Client, TestCase
+from django.test import Client, RequestFactory, TestCase, TransactionTestCase
 
 from .models import NotificationDevice, PushMessageLog
 
@@ -1085,8 +1085,9 @@ class SendPushMessageTest(TestCase):
             *[f"ticket-{i}" for i in range(len(devices) - 1)]
         )
 
-        # one dedup query + one bulk insert, however many devices
-        with self.assertNumQueries(2):
+        # One dedup query, one re-check before the request and one bulk insert
+        # (plus its savepoint and release), however many devices.
+        with self.assertNumQueries(5):
             send_push_message(devices, "title", "body")
 
         [sent] = mock_build.return_value.publish_multiple.call_args.args
@@ -1219,11 +1220,16 @@ class FakeExpoSession:
         self.failures = failures or {}
         self.always = always
         self.requests: list[list[str]] = []
+        self.payloads: list[list[dict]] = []
+        self.on_post = None
 
     def post(self, url, data=None, timeout=None):
         number = len(self.requests)
         tokens = [message["to"] for message in json.loads(data)]
         self.requests.append(tokens)
+        self.payloads.append(json.loads(data))
+        if self.on_post:
+            self.on_post()
         failure = self.failures.get(number, self.always)
         if isinstance(failure, Exception):
             raise failure
@@ -1231,7 +1237,11 @@ class FakeExpoSession:
         response.url = url
         if failure is None:
             response.status_code = 200
-            payload = {"data": [{"status": "ok", "id": f"t-{t}"} for t in tokens]}
+            payload = {
+                "data": [
+                    {"status": "ok", "id": f"{id(self)}-{number}-{t}"} for t in tokens
+                ]
+            }
             response._content = json.dumps(payload).encode()
         elif isinstance(failure, tuple):
             response.status_code = failure[0]
@@ -1262,6 +1272,68 @@ class SendPushMessageRetryTest(TestCase):
             return_value=PushClient(session=session),
         ):
             send_push_message(devices or self.devices, "title", "body")
+
+    def test_timeouts_are_retried(self):
+        session = FakeExpoSession({0: requests.exceptions.ReadTimeout()})
+        self._send(session, self.devices[:3])
+        self.assertEqual(len(session.requests), 2)
+        self.assertEqual(self._logged(), self._tokens(0, 3))
+
+    def test_requests_to_expo_have_a_timeout(self):
+        from notifications.helper import _build_push_client
+
+        for env in ({}, {"EXPO_PUSH_ACCESS_TOKEN": "test-expo-token"}):  # nosec
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                self.assertEqual(_build_push_client().timeout, 30)
+
+    def test_retry_skips_devices_another_worker_notified_meanwhile(self):
+        first, other = FakeExpoSession({0: 503}), FakeExpoSession()
+        self.sleep.side_effect = lambda _: self._send(other, self.devices[:2])
+
+        self._send(first, self.devices[:3])
+
+        self.assertEqual(set(other.requests[0]), self._tokens(0, 2))
+        self.assertEqual(set(first.requests[1]), self._tokens(2, 3))
+        self.assertEqual(self._logged(), self._tokens(0, 3))
+
+    def test_devices_deleted_after_scheduling_are_skipped(self):
+        NotificationDevice.objects.filter(pk=self.devices[5].pk).delete()
+        session = FakeExpoSession()
+
+        self._send(session)
+
+        expected = self._tokens(0, 250) - self._tokens(5, 6)
+        self.assertEqual(set(sum(session.requests, [])), expected)
+        self.assertEqual(self._logged(), expected)
+
+    def test_copies_of_an_article_push_replace_each_other(self):
+        from exponent_server_sdk import PushClient
+        from notifications.helper import send_push_message
+
+        session = FakeExpoSession()
+        with patch(
+            "notifications.helper._build_push_client",
+            return_value=PushClient(session=session),
+        ):
+            for body, url in (
+                ("Title", "https://a.de/1/"),
+                ("Edited title", "https://a.de/1/"),
+                ("Other", "https://a.de/2/"),
+            ):
+                send_push_message(self.devices[:1], "t", body, {"url": url})
+
+        first, edited, other = (m[0] for m in session.payloads)
+        self.assertEqual(first["collapseId"], first["tag"])
+        self.assertEqual(first["tag"], edited["tag"])
+        self.assertNotEqual(first["tag"], other["tag"])
+        # APNs rejects collapse IDs above 64 bytes
+        self.assertLessEqual(len(first["collapseId"].encode()), 64)
+
+    def test_queue_repeats_failed_batches_and_hands_out_one_at_a_time(self):
+        from django.conf import settings
+
+        self.assertEqual(settings.Q_CLUSTER["max_attempts"], 3)
+        self.assertEqual(settings.Q_CLUSTER["bulk"], 1)
 
     def _logged(self):
         return set(PushMessageLog.objects.values_list("to__expo_token", flat=True))
@@ -1326,6 +1398,65 @@ class SendPushMessageRetryTest(TestCase):
         self.assertLess(
             sum(PUSH_RETRY_DELAYS_SECONDS), settings.Q_CLUSTER["timeout"] / 2
         )
+
+
+class PushDeviceDeletedTest(TransactionTestCase):
+    """TransactionTestCase, because foreign keys are only checked on commit."""
+
+    def setUp(self):
+        self.devices = NotificationDevice.objects.bulk_create(
+            NotificationDevice(expo_token=f"ExponentPushToken[{i}]") for i in range(3)
+        )
+
+    def test_device_deleted_during_the_request_keeps_the_other_logs(self):
+        from exponent_server_sdk import PushClient
+        from notifications.helper import send_push_message
+
+        gone = self.devices[1]
+        session = FakeExpoSession()
+        session.on_post = NotificationDevice.objects.filter(pk=gone.pk).delete
+        with patch(
+            "notifications.helper._build_push_client",
+            return_value=PushClient(session=session),
+        ):
+            send_push_message(self.devices, "title", "body")
+
+        self.assertEqual(
+            set(PushMessageLog.objects.values_list("to_id", flat=True)),
+            {self.devices[0].pk, self.devices[2].pk},
+        )
+
+    @patch.dict(os.environ, {"NOTIFICATION_BEARER": "abcd"})
+    def test_deletions_while_scheduling_skip_no_other_device(self):
+        from notifications.services.webhook_new_post import webhook_new_post
+
+        scheduled = []
+
+        def schedule(_name, devices, *_args, **_kwargs):
+            scheduled.extend(d.pk for d in devices)
+            NotificationDevice.objects.filter(pk=self.devices[0].pk).delete()
+
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(
+            [{"title": {"rendered": "T"}, "link": "https://volksverpetzer.de/a/b/"}]
+        ).encode()
+        module = "notifications.services.webhook_new_post"
+        with (
+            patch(f"{module}.PUSH_BATCH_SIZE", 1),
+            patch(f"{module}.requests.get", return_value=response),
+            patch(f"{module}.async_task", side_effect=schedule),
+        ):
+            webhook_new_post(
+                RequestFactory().post(
+                    "/",
+                    data=json.dumps({"post": {"post_name": "b"}}),
+                    content_type="application/json",
+                    HTTP_AUTHORIZATION="Bearer abcd",
+                )
+            )
+
+        self.assertEqual(scheduled, [d.pk for d in self.devices])
 
 
 class ImagePushMessageTest(TestCase):

@@ -1,8 +1,9 @@
+import hashlib
 import logging
 import os
 import time
 from datetime import timedelta
-from typing import Iterable, Iterator
+from typing import Iterable
 
 import requests
 from exponent_server_sdk import (  # type: ignore[reportUnknownParameterType]
@@ -13,8 +14,15 @@ from exponent_server_sdk import (  # type: ignore[reportUnknownParameterType]
     PushServerError,
     PushTicketError,
 )
+from django.db import IntegrityError, transaction
+from django.db.models import Exists, OuterRef
 from django.utils import timezone
-from requests.exceptions import ConnectionError, HTTPError
+from requests.exceptions import (
+    ChunkedEncodingError,
+    ConnectionError,
+    RequestException,
+    Timeout,
+)
 
 from .models import NotificationDevice, PushMessageLog
 
@@ -22,29 +30,47 @@ logger = logging.getLogger(__name__)
 
 
 class ImagePushMessage(PushMessage):
-    """PushMessage that also sets Expo's `richContent.image` field.
+    """PushMessage that also sets Expo's `richContent.image`, `collapseId` and
+    `tag` fields.
 
-    exponent_server_sdk 2.2.0 doesn't expose richContent yet, so this
+    exponent_server_sdk 2.2.0 doesn't expose them yet, so this
     overrides get_payload as the SDK's own docstring recommends for
     fields it hasn't caught up with upstream.
     """
 
-    def __new__(cls, *args, image: str | None = None, **kwargs):
+    def __new__(
+        cls,
+        *args,
+        image: str | None = None,
+        collapse_id: str | None = None,
+        **kwargs,
+    ):
         self = super().__new__(cls, *args, **kwargs)
         self.image = image
+        self.collapse_id = collapse_id
         return self
 
     def get_payload(self):
         payload = super().get_payload()
         if self.image:
             payload["richContent"] = {"image": self.image}
+        if self.collapse_id:
+            # A second copy replaces the first one instead of showing twice:
+            # iOS goes by collapseId, Android by tag.
+            payload["collapseId"] = self.collapse_id
+            payload["tag"] = self.collapse_id
         return payload
+
+
+# Without a limit, one hanging request blocks the worker until django-q kills
+# the task.
+PUSH_REQUEST_TIMEOUT_SECONDS = 30
 
 
 def _build_push_client() -> PushClient:
     expo_token = os.getenv("EXPO_PUSH_ACCESS_TOKEN")
     if not expo_token:
-        return PushClient()
+        return PushClient(timeout=PUSH_REQUEST_TIMEOUT_SECONDS)
     session = requests.Session()
     session.headers.update(
         {
@@ -54,7 +80,7 @@ def _build_push_client() -> PushClient:
             "Authorization": f"Bearer {expo_token}",
         }
     )
-    return PushClient(session=session)
+    return PushClient(session=session, timeout=PUSH_REQUEST_TIMEOUT_SECONDS)
 
 
 # Devices per django-q task. The webhook schedules one task per batch, and
@@ -62,11 +88,11 @@ def _build_push_client() -> PushClient:
 # batches keep the publish fast. The SDK splits a batch into Expo requests of
 # 100 messages (Expo's per-request limit).
 PUSH_BATCH_SIZE = 500
-# Pause after each batch. Expo allows ~600 notifications per second per
-# project; one 500-device batch every couple of seconds stays far below that.
-# This used to be 15 s per 100 devices, which made a fact-check push to ~20k
-# devices take over an hour.
-PUSH_BATCH_PAUSE_SECONDS = 1
+# Pause after each batch. Reliable matters more than fast here: about 20k devices
+# take roughly 15 minutes with one worker. Several containers can send at the
+# same time, and this keeps them together well below Expo's limit of 600
+# notifications per second, and the readers from all opening the article at once.
+PUSH_BATCH_PAUSE_SECONDS = 15
 # Waits before retrying a request that failed temporarily. The budget is shared
 # by all requests of a batch: about 8 minutes in total, which outlasts a short
 # Expo outage (5 minutes on 2026-12-22) and stays well below the django-q
@@ -150,72 +176,94 @@ def send_push_message(
     )
     client = _build_push_client()
     retry_delays = iter(PUSH_RETRY_DELAYS_SECONDS)
+    collapse_id = _collapse_id(title, body, extra)
+
+    def build_message(device: NotificationDevice) -> PushMessage:
+        return ImagePushMessage(  # type: ignore[reportUnknownParameterType]
+            to=device.expo_token,
+            body=body,
+            title=title,
+            data=extra,
+            image=image,
+            channel_id=channel_id,
+            collapse_id=collapse_id,
+        )
+
     first_error: Exception | None = None
     # One request at a time, logged right away: publish_multiple would drop the
     # tickets of the requests that went through when a later one fails, and a
     # retry would then notify those devices twice.
     for start in range(0, len(devices_to_notify), PushClient.DEFAULT_MAX_MESSAGE_COUNT):
         chunk = devices_to_notify[start : start + PushClient.DEFAULT_MAX_MESSAGE_COUNT]
-        messages = [
-            ImagePushMessage(  # type: ignore[reportUnknownParameterType]
-                to=device.expo_token,
-                body=body,
-                title=title,
-                data=extra,
-                image=image,
-                channel_id=channel_id,
-            )
-            for device in chunk
-        ]
-        try:
-            responses = _publish_with_retries(client, messages, retry_delays)
-        except (PushServerError, ConnectionError, HTTPError) as exc:
-            logger.error(
-                "send_push_message: giving up on %d device(s) for title=%s body=%s: "
-                "%r, errors=%s, response_data=%s",
-                len(chunk),
-                title,
-                body,
-                exc,
-                getattr(exc, "errors", None),
-                getattr(exc, "response_data", None),
-            )
-            first_error = first_error or exc
-            continue
-        _log_tickets(chunk, responses, title, body, extra, image)
+        while True:
+            # Look again before every attempt: devices may be gone since the
+            # batch was scheduled, or another worker may have notified them
+            # while this one was waiting.
+            pending = _still_to_notify(chunk, title, body)
+            if not pending:
+                break
+            try:
+                responses = client.publish_multiple([build_message(d) for d in pending])
+            except (PushServerError, RequestException) as exc:
+                delay = next(retry_delays, None) if _is_temporary(exc) else None
+                if delay is None:
+                    logger.error(
+                        "send_push_message: giving up on %d device(s) for title=%s "
+                        "body=%s: %r, errors=%s, response_data=%s",
+                        len(pending),
+                        title,
+                        body,
+                        exc,
+                        getattr(exc, "errors", None),
+                        getattr(exc, "response_data", None),
+                    )
+                    first_error = first_error or exc
+                    break
+                logger.warning(
+                    "send_push_message: temporary error for %d device(s), "
+                    "retrying in %d s: %r",
+                    len(pending),
+                    delay,
+                    exc,
+                )
+                time.sleep(delay)
+            else:
+                _log_tickets(pending, responses, title, body, extra, image)
+                break
 
     if first_error:
-        # Marks the django-q task as failed.
+        # Marks the django-q task as failed, so the queue repeats it later. The
+        # devices that were notified are skipped then.
         raise first_error
 
 
+def _collapse_id(title: str, body: str, extra: dict | None) -> str:
+    """Same ID for every push about the same article. APNs allows 64 bytes."""
+    key = (extra or {}).get("url") or f"{title}\n{body}"
+    return hashlib.sha256(key.encode()).hexdigest()[:32]
+
+
+def _still_to_notify(
+    devices: list[NotificationDevice], title: str, body: str
+) -> list[NotificationDevice]:
+    """The given devices that still exist and have no log for this push yet."""
+    already_sent = PushMessageLog.objects.filter(
+        to=OuterRef("pk"), title=title, body=body
+    )
+    return list(
+        NotificationDevice.objects.filter(
+            ~Exists(already_sent), pk__in=[d.pk for d in devices]
+        ).order_by("pk")
+    )
+
+
 def _is_temporary(exc: Exception) -> bool:
-    """Whether a retry can help: rate limit, server error or lost connection."""
-    if isinstance(exc, ConnectionError):
+    """Whether a retry can help: rate limit, server error, timeout or lost
+    connection."""
+    if isinstance(exc, (ConnectionError, Timeout, ChunkedEncodingError)):
         return True
     status = getattr(getattr(exc, "response", None), "status_code", None)
     return isinstance(status, int) and (status == 429 or status >= 500)
-
-
-def _publish_with_retries(
-    client: PushClient, messages: list[PushMessage], retry_delays: Iterator[int]
-):
-    """Send one request, retrying temporary errors while `retry_delays` lasts."""
-    while True:
-        try:
-            return client.publish_multiple(messages)
-        except (PushServerError, ConnectionError, HTTPError) as exc:
-            delay = next(retry_delays, None) if _is_temporary(exc) else None
-            if delay is None:
-                raise
-            logger.warning(
-                "send_push_message: temporary error for %d device(s), "
-                "retrying in %d s: %r",
-                len(messages),
-                delay,
-                exc,
-            )
-        time.sleep(delay)
 
 
 def _log_tickets(
@@ -276,7 +324,7 @@ def _log_tickets(
             )
         )
 
-    PushMessageLog.objects.bulk_create(logs)
+    _save_logs(logs)
     if unregistered:
         NotificationDevice.objects.filter(pk__in=unregistered).delete()
     if failed:
@@ -287,6 +335,23 @@ def _log_tickets(
             title,
             body,
         )
+
+
+def _save_logs(logs: list[PushMessageLog]) -> None:
+    try:
+        with transaction.atomic():
+            PushMessageLog.objects.bulk_create(logs)
+        return
+    except IntegrityError:
+        # Usually a device that was deleted during the request. These pushes are
+        # out, so keep every other log: without it a repeat notifies again.
+        logger.warning("send_push_message: saving %d log(s) one by one", len(logs))
+    for log in logs:
+        try:
+            with transaction.atomic():
+                log.save(force_insert=True)
+        except IntegrityError as exc:
+            logger.warning("send_push_message: could not log %s: %s", log.pk, exc)
 
 
 def check_receipts(responses: Iterable[PushMessage]):

@@ -5,7 +5,6 @@ import os
 from urllib.parse import urlparse
 
 import requests
-from django.core.paginator import Paginator
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.utils.crypto import constant_time_compare
 from django.views.decorators.csrf import csrf_exempt
@@ -190,9 +189,11 @@ def webhook_new_post(request: HttpRequest):
         qs = qs.filter(notification_new_post=True)
         channel_id = "new_post"
     logger.debug("Queue size: %s", queue_size())
-    paginator = Paginator(qs, PUSH_BATCH_SIZE)
-    for page in paginator.page_range:
-        devices = paginator.page(page).object_list
+    # Load the list once. Reading it page by page would skip devices when the
+    # worker deletes unregistered ones in between and the pages shift.
+    all_devices = list(qs)
+    for start in range(0, len(all_devices), PUSH_BATCH_SIZE):
+        devices = all_devices[start : start + PUSH_BATCH_SIZE]
         try:
             logger.info("scheduling notification batch")
             link_raw = post.get("link")
