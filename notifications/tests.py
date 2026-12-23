@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import requests
 
 from django.contrib.auth.models import User
+from django.db import OperationalError
 from django.http import HttpRequest
 from django.test import Client, RequestFactory, TestCase, TransactionTestCase
 
@@ -1323,11 +1324,40 @@ class SendPushMessageRetryTest(TestCase):
                 send_push_message(self.devices[:1], "t", body, {"url": url})
 
         first, edited, other = (m[0] for m in session.payloads)
-        self.assertEqual(first["collapseId"], first["tag"])
         self.assertEqual(first["tag"], edited["tag"])
         self.assertNotEqual(first["tag"], other["tag"])
+
+    def test_only_iphones_get_a_collapse_id(self):
+        for device, platform in zip(self.devices, ("ios", "android", "")):
+            device.platform = platform
+            device.save()
+        session = FakeExpoSession()
+
+        self._send(session, self.devices[:3])
+
+        ios, android, unknown = session.payloads[0]
+        self.assertEqual(ios["collapseId"], ios["tag"])
         # APNs rejects collapse IDs above 64 bytes
-        self.assertLessEqual(len(first["collapseId"].encode()), 64)
+        self.assertLessEqual(len(ios["collapseId"].encode()), 64)
+        for payload in (android, unknown):
+            self.assertNotIn("collapseId", payload)
+            self.assertEqual(payload["tag"], ios["tag"])
+
+    def test_long_texts_are_cut_to_what_the_log_can_store(self):
+        from exponent_server_sdk import PushClient
+        from notifications.helper import send_push_message
+
+        session = FakeExpoSession()
+        with patch(
+            "notifications.helper._build_push_client",
+            return_value=PushClient(session=session),
+        ):
+            for _ in range(2):
+                send_push_message(self.devices[:1], "t" * 300, "b" * 300)
+
+        self.assertEqual(len(session.requests), 1)
+        [log] = PushMessageLog.objects.all()
+        self.assertEqual((len(log.title), len(log.body)), (256, 256))
 
     def test_queue_repeats_failed_batches_and_hands_out_one_at_a_time(self):
         from django.conf import settings
@@ -1426,15 +1456,9 @@ class PushDeviceDeletedTest(TransactionTestCase):
             {self.devices[0].pk, self.devices[2].pk},
         )
 
-    @patch.dict(os.environ, {"NOTIFICATION_BEARER": "abcd"})
-    def test_deletions_while_scheduling_skip_no_other_device(self):
+    def _webhook(self, async_task):
+        """Fire the new-post webhook with one device per batch."""
         from notifications.services.webhook_new_post import webhook_new_post
-
-        scheduled = []
-
-        def schedule(_name, devices, *_args, **_kwargs):
-            scheduled.extend(d.pk for d in devices)
-            NotificationDevice.objects.filter(pk=self.devices[0].pk).delete()
 
         response = requests.Response()
         response.status_code = 200
@@ -1443,11 +1467,13 @@ class PushDeviceDeletedTest(TransactionTestCase):
         ).encode()
         module = "notifications.services.webhook_new_post"
         with (
+            patch.dict(os.environ, {"NOTIFICATION_BEARER": "abcd"}),
             patch(f"{module}.PUSH_BATCH_SIZE", 1),
+            patch(f"{module}.time.sleep"),
             patch(f"{module}.requests.get", return_value=response),
-            patch(f"{module}.async_task", side_effect=schedule),
+            patch(f"{module}.async_task", side_effect=async_task),
         ):
-            webhook_new_post(
+            return webhook_new_post(
                 RequestFactory().post(
                     "/",
                     data=json.dumps({"post": {"post_name": "b"}}),
@@ -1455,6 +1481,43 @@ class PushDeviceDeletedTest(TransactionTestCase):
                     HTTP_AUTHORIZATION="Bearer abcd",
                 )
             )
+
+    def test_scheduling_a_batch_is_retried(self):
+        scheduled, failures = [], [OperationalError("blip"), OperationalError("blip")]
+
+        def schedule(_name, devices, *_args, **_kwargs):
+            if len(scheduled) == 1 and failures:
+                raise failures.pop()
+            scheduled.extend(d.pk for d in devices)
+
+        self._webhook(schedule)
+
+        self.assertEqual(scheduled, [d.pk for d in self.devices])
+
+    def test_a_batch_that_cannot_be_scheduled_does_not_stop_the_others(self):
+        scheduled = []
+
+        def schedule(_name, devices, *_args, **_kwargs):
+            if devices[0].pk == self.devices[1].pk:
+                raise OperationalError("down")
+            scheduled.extend(d.pk for d in devices)
+
+        with self.assertLogs(
+            "notifications.services.webhook_new_post", level="ERROR"
+        ) as logs:
+            self._webhook(schedule)
+
+        self.assertEqual(scheduled, [self.devices[0].pk, self.devices[2].pk])
+        self.assertIn("1 device(s) will not get this push", "\n".join(logs.output))
+
+    def test_deletions_while_scheduling_skip_no_other_device(self):
+        scheduled = []
+
+        def schedule(_name, devices, *_args, **_kwargs):
+            scheduled.extend(d.pk for d in devices)
+            NotificationDevice.objects.filter(pk=self.devices[0].pk).delete()
+
+        self._webhook(schedule)
 
         self.assertEqual(scheduled, [d.pk for d in self.devices])
 

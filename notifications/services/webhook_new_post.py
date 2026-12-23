@@ -2,6 +2,7 @@ import html
 import json
 import logging
 import os
+import time
 from urllib.parse import urlparse
 
 import requests
@@ -20,6 +21,10 @@ from notifications.models import NotificationDevice
 logger = logging.getLogger(__name__)
 
 DEFAULT_SITE = "volksverpetzer.de"
+
+# Waits before retrying to queue a batch. Short, because WordPress waits for the
+# webhook during publishing.
+SCHEDULE_RETRY_DELAYS_SECONDS = (1, 3)
 
 # WordPress sites that may fire the new-post webhook. The source site is
 # derived from the post permalink's domain (see _resolve_site). Each site has
@@ -192,27 +197,43 @@ def webhook_new_post(request: HttpRequest):
     # Load the list once. Reading it page by page would skip devices when the
     # worker deletes unregistered ones in between and the pages shift.
     all_devices = list(qs)
+    link_raw = post.get("link")
+    extra = {"url": link_raw.replace("\\/", "/") if isinstance(link_raw, str) else ""}
+    image = image_url.replace("\\/", "/") if image_url else None
     for start in range(0, len(all_devices), PUSH_BATCH_SIZE):
-        devices = all_devices[start : start + PUSH_BATCH_SIZE]
+        _schedule_batch(
+            all_devices[start : start + PUSH_BATCH_SIZE],
+            appName + (" | Faktencheck" if isFactCheck else " | Beitrag"),
+            title,
+            extra=extra,
+            image=image,
+            channel_id=channel_id,
+        )
+
+    return JsonResponse({"status": "ok"})
+
+
+def _schedule_batch(devices: list[NotificationDevice], *args, **kwargs) -> None:
+    """Queue one batch, retrying a short database problem."""
+    for delay in (*SCHEDULE_RETRY_DELAYS_SECONDS, None):
         try:
             logger.info("scheduling notification batch")
-            link_raw = post.get("link")
-            extra = {
-                "url": link_raw.replace("\\/", "/") if isinstance(link_raw, str) else ""
-            }
-            image = image_url.replace("\\/", "/") if image_url else None
-
             async_task(
                 "notifications.helper.send_push_message_delayed",
                 devices,
-                appName + (" | Faktencheck" if isFactCheck else " | Beitrag"),
-                title,
-                extra=extra,
-                image=image,
-                channel_id=channel_id,
+                *args,
                 group="notifications",
+                **kwargs,
             )
-        except Exception as e:
-            logger.exception("Error in notification batch: %s", e)
-
-    return JsonResponse({"status": "ok"})
+            return
+        except Exception:
+            if delay is None:
+                logger.exception(
+                    "Could not schedule a batch: %d device(s) will not get this push",
+                    len(devices),
+                )
+                return
+            logger.warning(
+                "Scheduling a batch failed, retrying in %d s", delay, exc_info=True
+            )
+        time.sleep(delay)

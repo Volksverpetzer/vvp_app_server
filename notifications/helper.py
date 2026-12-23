@@ -43,11 +43,13 @@ class ImagePushMessage(PushMessage):
         *args,
         image: str | None = None,
         collapse_id: str | None = None,
+        tag: str | None = None,
         **kwargs,
     ):
         self = super().__new__(cls, *args, **kwargs)
         self.image = image
         self.collapse_id = collapse_id
+        self.tag = tag
         return self
 
     def get_payload(self):
@@ -55,10 +57,9 @@ class ImagePushMessage(PushMessage):
         if self.image:
             payload["richContent"] = {"image": self.image}
         if self.collapse_id:
-            # A second copy replaces the first one instead of showing twice:
-            # iOS goes by collapseId, Android by tag.
             payload["collapseId"] = self.collapse_id
-            payload["tag"] = self.collapse_id
+        if self.tag:
+            payload["tag"] = self.tag
         return payload
 
 
@@ -88,6 +89,8 @@ def _build_push_client() -> PushClient:
 # batches keep the publish fast. The SDK splits a batch into Expo requests of
 # 100 messages (Expo's per-request limit).
 PUSH_BATCH_SIZE = 500
+# Length of PushMessageLog.title and .body.
+PUSH_TEXT_MAX_LENGTH = 256
 # Pause after each batch. Reliable matters more than fast here: about 20k devices
 # take roughly 15 minutes with one worker. Several containers can send at the
 # same time, and this keeps them together well below Expo's limit of 600
@@ -125,6 +128,10 @@ def send_push_message(
     # push type (new_post / new_fact_check / new_pruefpunkt). Without it Android
     # files the push under a generic "Miscellaneous" channel.
     devices = list(devices)
+    # PushMessageLog can't store more. A push that is sent but not logged would
+    # go out again on every repeat.
+    title = title[:PUSH_TEXT_MAX_LENGTH]
+    body = body[:PUSH_TEXT_MAX_LENGTH]
     # Skip devices that already got a push with the same title and body. One
     # query for the whole batch: the latest prior log per device decides.
     prior_logs = (
@@ -176,7 +183,7 @@ def send_push_message(
     )
     client = _build_push_client()
     retry_delays = iter(PUSH_RETRY_DELAYS_SECONDS)
-    collapse_id = _collapse_id(title, body, extra)
+    article_id = _article_id(title, body, extra)
 
     def build_message(device: NotificationDevice) -> PushMessage:
         return ImagePushMessage(  # type: ignore[reportUnknownParameterType]
@@ -186,7 +193,11 @@ def send_push_message(
             data=extra,
             image=image,
             channel_id=channel_id,
-            collapse_id=collapse_id,
+            # A second copy replaces the first instead of showing twice: iOS goes
+            # by collapseId, Android by tag. No collapseId for Android, where FCM
+            # keeps only four of them for an offline device and drops the rest.
+            collapse_id=article_id if device.platform == "ios" else None,
+            tag=article_id,
         )
 
     first_error: Exception | None = None
@@ -237,7 +248,7 @@ def send_push_message(
         raise first_error
 
 
-def _collapse_id(title: str, body: str, extra: dict | None) -> str:
+def _article_id(title: str, body: str, extra: dict | None) -> str:
     """Same ID for every push about the same article. APNs allows 64 bytes."""
     key = (extra or {}).get("url") or f"{title}\n{body}"
     return hashlib.sha256(key.encode()).hexdigest()[:32]
