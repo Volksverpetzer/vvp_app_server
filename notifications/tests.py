@@ -1138,8 +1138,9 @@ class SendPushMessageTest(TestCase):
         with self.assertRaises(PushServerError):
             send_push_message([self.device], "title", "body2")
 
+    @patch("notifications.helper.time.sleep")
     @patch("notifications.helper._build_push_client")
-    def test_connection_error_is_reraised(self, mock_build):
+    def test_connection_error_is_reraised(self, mock_build, _sleep):
         from requests.exceptions import ConnectionError as ReqConnectionError
 
         mock_build.return_value.publish_multiple.side_effect = ReqConnectionError()
@@ -1207,6 +1208,124 @@ class SendPushMessageTest(TestCase):
 
         [sent_message] = mock_build.return_value.publish_multiple.call_args.args[0]
         self.assertEqual(sent_message.get_payload()["channelId"], "new_post")
+
+
+class FakeExpoSession:
+    """Stands in for requests.Session: accepts every push, except where
+    `failures` scripts a status code, an exception or a (status, JSON) pair
+    for the n-th request (0-based)."""
+
+    def __init__(self, failures=None, always=None):
+        self.failures = failures or {}
+        self.always = always
+        self.requests: list[list[str]] = []
+
+    def post(self, url, data=None, timeout=None):
+        number = len(self.requests)
+        tokens = [message["to"] for message in json.loads(data)]
+        self.requests.append(tokens)
+        failure = self.failures.get(number, self.always)
+        if isinstance(failure, Exception):
+            raise failure
+        response = requests.Response()
+        response.url = url
+        if failure is None:
+            response.status_code = 200
+            payload = {"data": [{"status": "ok", "id": f"t-{t}"} for t in tokens]}
+            response._content = json.dumps(payload).encode()
+        elif isinstance(failure, tuple):
+            response.status_code = failure[0]
+            response._content = json.dumps(failure[1]).encode()
+        else:
+            response.status_code = failure
+            response._content = b"Service Unavailable"
+        return response
+
+
+class SendPushMessageRetryTest(TestCase):
+    """Runs against the real Expo SDK client with a fake HTTP session."""
+
+    def setUp(self):
+        self.devices = NotificationDevice.objects.bulk_create(
+            NotificationDevice(expo_token=f"ExponentPushToken[{i}]") for i in range(250)
+        )
+        sleep = patch("notifications.helper.time.sleep")
+        self.sleep = sleep.start()
+        self.addCleanup(sleep.stop)
+
+    def _send(self, session, devices=None):
+        from exponent_server_sdk import PushClient
+        from notifications.helper import send_push_message
+
+        with patch(
+            "notifications.helper._build_push_client",
+            return_value=PushClient(session=session),
+        ):
+            send_push_message(devices or self.devices, "title", "body")
+
+    def _logged(self):
+        return set(PushMessageLog.objects.values_list("to__expo_token", flat=True))
+
+    def _tokens(self, start, stop):
+        return {d.expo_token for d in self.devices[start:stop]}
+
+    def test_retry_repeats_only_the_failed_request(self):
+        session = FakeExpoSession({1: 503})
+
+        self._send(session)
+
+        self.assertEqual([len(r) for r in session.requests], [100, 100, 100, 50])
+        self.assertEqual(session.requests[1], session.requests[2])
+        self.assertEqual(self._logged(), self._tokens(0, 250))
+        self.assertEqual(self.sleep.call_count, 1)
+
+    def test_temporary_errors_are_retried(self):
+        rate_limited = (429, {"errors": [{"code": "TOO_MANY_REQUESTS"}]})
+        dropped = requests.exceptions.ConnectionError()
+        for failure in (500, 502, 504, rate_limited, dropped):
+            with self.subTest(failure=failure):
+                PushMessageLog.objects.all().delete()
+                session = FakeExpoSession({0: failure})
+                self._send(session, self.devices[:3])
+                self.assertEqual(len(session.requests), 2)
+                self.assertEqual(self._logged(), self._tokens(0, 3))
+
+    def test_permanent_error_is_not_retried_and_other_requests_still_go_out(self):
+        from exponent_server_sdk import PushServerError
+
+        session = FakeExpoSession({1: (400, {"errors": [{"code": "API_ERROR"}]})})
+
+        with self.assertRaises(PushServerError):
+            self._send(session)
+
+        self.assertEqual(len(session.requests), 3)
+        self.assertEqual(self._logged(), self._tokens(0, 100) | self._tokens(200, 250))
+        self.sleep.assert_not_called()
+
+    def test_retries_share_one_budget_per_batch(self):
+        from notifications.helper import PUSH_RETRY_DELAYS_SECONDS
+
+        session = FakeExpoSession(always=503)
+
+        with self.assertRaises(requests.exceptions.HTTPError):
+            self._send(session)
+
+        waited = [call.args[0] for call in self.sleep.call_args_list]
+        self.assertEqual(waited, list(PUSH_RETRY_DELAYS_SECONDS))
+        # 3 requests plus the retries; all three were tried at least once
+        self.assertEqual(len(session.requests), 3 + len(waited))
+        self.assertEqual(self._logged(), set())
+
+    def test_retry_waits_fit_into_the_task_timeout(self):
+        from django.conf import settings
+        from notifications.helper import PUSH_RETRY_DELAYS_SECONDS
+
+        # Outlasts the 5-minute Expo outage of 2026-12-22, and leaves the
+        # worker more than half of its time limit for the sending itself.
+        self.assertGreater(sum(PUSH_RETRY_DELAYS_SECONDS), 300)
+        self.assertLess(
+            sum(PUSH_RETRY_DELAYS_SECONDS), settings.Q_CLUSTER["timeout"] / 2
+        )
 
 
 class ImagePushMessageTest(TestCase):

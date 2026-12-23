@@ -2,7 +2,7 @@ import logging
 import os
 import time
 from datetime import timedelta
-from typing import Iterable
+from typing import Iterable, Iterator
 
 import requests
 from exponent_server_sdk import (  # type: ignore[reportUnknownParameterType]
@@ -67,6 +67,11 @@ PUSH_BATCH_SIZE = 500
 # This used to be 15 s per 100 devices, which made a fact-check push to ~20k
 # devices take over an hour.
 PUSH_BATCH_PAUSE_SECONDS = 1
+# Waits before retrying a request that failed temporarily. The budget is shared
+# by all requests of a batch: about 8 minutes in total, which outlasts a short
+# Expo outage (5 minutes on 2026-12-22) and stays well below the django-q
+# timeout of 30 minutes.
+PUSH_RETRY_DELAYS_SECONDS = (10, 30, 60, 120, 240)
 
 
 def send_push_message_delayed(
@@ -144,43 +149,83 @@ def send_push_message(
         len(devices_to_notify),
     )
     client = _build_push_client()
-    try:
-        responses = client.publish_multiple(
-            [
-                ImagePushMessage(  # type: ignore[reportUnknownParameterType]
-                    to=device.expo_token,
-                    body=body,
-                    title=title,
-                    data=extra,
-                    image=image,
-                    channel_id=channel_id,
-                )
-                for device in devices_to_notify
-            ]
-        )
-    except PushServerError as exc:
-        # Encountered some likely formatting/validation error.
-        logger.error(
-            "PushServerError for tokens=%s, message=%s, extra=%s, "
-            "errors=%s, response_data=%s",
-            [d.expo_token for d in devices_to_notify],
-            title,
-            extra,
-            exc.errors,
-            exc.response_data,
-        )
-        raise
-    except (ConnectionError, HTTPError):
-        # Encountered some Connection or HTTP error - retry a few times in
-        # case it is transient.
-        logger.warning(
-            "Connection/HTTP error for tokens=%s, message=%s, extra=%s",
-            [d.expo_token for d in devices_to_notify],
-            title,
-            extra,
-        )
-        raise
+    retry_delays = iter(PUSH_RETRY_DELAYS_SECONDS)
+    first_error: Exception | None = None
+    # One request at a time, logged right away: publish_multiple would drop the
+    # tickets of the requests that went through when a later one fails, and a
+    # retry would then notify those devices twice.
+    for start in range(0, len(devices_to_notify), PushClient.DEFAULT_MAX_MESSAGE_COUNT):
+        chunk = devices_to_notify[start : start + PushClient.DEFAULT_MAX_MESSAGE_COUNT]
+        messages = [
+            ImagePushMessage(  # type: ignore[reportUnknownParameterType]
+                to=device.expo_token,
+                body=body,
+                title=title,
+                data=extra,
+                image=image,
+                channel_id=channel_id,
+            )
+            for device in chunk
+        ]
+        try:
+            responses = _publish_with_retries(client, messages, retry_delays)
+        except (PushServerError, ConnectionError, HTTPError) as exc:
+            logger.error(
+                "send_push_message: giving up on %d device(s) for title=%s body=%s: "
+                "%r, errors=%s, response_data=%s",
+                len(chunk),
+                title,
+                body,
+                exc,
+                getattr(exc, "errors", None),
+                getattr(exc, "response_data", None),
+            )
+            first_error = first_error or exc
+            continue
+        _log_tickets(chunk, responses, title, body, extra, image)
 
+    if first_error:
+        # Marks the django-q task as failed.
+        raise first_error
+
+
+def _is_temporary(exc: Exception) -> bool:
+    """Whether a retry can help: rate limit, server error or lost connection."""
+    if isinstance(exc, ConnectionError):
+        return True
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return isinstance(status, int) and (status == 429 or status >= 500)
+
+
+def _publish_with_retries(
+    client: PushClient, messages: list[PushMessage], retry_delays: Iterator[int]
+):
+    """Send one request, retrying temporary errors while `retry_delays` lasts."""
+    while True:
+        try:
+            return client.publish_multiple(messages)
+        except (PushServerError, ConnectionError, HTTPError) as exc:
+            delay = next(retry_delays, None) if _is_temporary(exc) else None
+            if delay is None:
+                raise
+            logger.warning(
+                "send_push_message: temporary error for %d device(s), "
+                "retrying in %d s: %r",
+                len(messages),
+                delay,
+                exc,
+            )
+        time.sleep(delay)
+
+
+def _log_tickets(
+    devices: list[NotificationDevice],
+    responses,
+    title: str,
+    body: str,
+    extra: dict | None,
+    image: str | None,
+) -> None:
     # Map responses back to devices. A failed ticket must not stop the loop:
     # every message before and after it was already sent, and without its log
     # row a later re-fire would push it a second time and process_receipts
@@ -188,7 +233,7 @@ def send_push_message(
     logs: list[PushMessageLog] = []
     unregistered: list[int] = []
     failed = 0
-    for device, response in zip(devices_to_notify, responses):
+    for device, response in zip(devices, responses):
         try:
             # We got a response back, but we don't know whether it's an error
             # yet. This call raises errors so we can handle them with normal
@@ -238,7 +283,7 @@ def send_push_message(
         logger.error(
             "send_push_message: %d of %d ticket(s) failed for title=%s body=%s",
             failed,
-            len(devices_to_notify),
+            len(devices),
             title,
             body,
         )
