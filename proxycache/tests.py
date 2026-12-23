@@ -10,6 +10,7 @@ from django.db import IntegrityError, transaction
 
 from django.test import Client, RequestFactory, TestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone
 
 from proxycache.helper import (
     fully_unquote,
@@ -1284,7 +1285,188 @@ class PlausibleFailureTest(TestCase):
         self.assertEqual(mock_post.call_count, 2)
 
 
+class CachedCountsTest(TestCase):
+    """Counts come from the cache while fresh, and outlive a Plausible outage.
+
+    Uses the real two-layer cache; only the HTTP calls are mocked.
+    """
+
+    HOUR = 60 * 60
+
+    def setUp(self):
+        self.client = Client()
+        self._clear_caches()
+        self.addCleanup(self._clear_caches)
+        reset_plausible_cooldown()
+        self.addCleanup(reset_plausible_cooldown)
+        post = patch("proxycache.services.analytics.requests.post")
+        self.plausible = post.start()
+        self.addCleanup(post.stop)
+        # Age of the post in WordPress, which decides how long /stats/ is fresh.
+        age = patch("proxycache.services.analytics.get_post_age", return_value=None)
+        self.post_age = age.start()
+        self.addCleanup(age.stop)
+
+    @staticmethod
+    def _clear_caches():
+        from django.core.cache import caches
+
+        caches["default"].clear()
+        caches["persistent"].clear()
+
+    def _plausible_answers(self, value):
+        self.plausible.return_value = MagicMock(
+            status_code=200, json=lambda: {"results": [{"metrics": [value]}]}
+        )
+
+    def _plausible_refuses(self):
+        self.plausible.return_value = MagicMock(
+            status_code=429, headers={}, text="limit is 600 per hour"
+        )
+
+    def _get(self, name, age=0):
+        """GET a count as if the request had been made `age` seconds ago."""
+        past = time.time() - age
+        past_dt = timezone.now() - timedelta(seconds=age)
+        with (
+            patch("time.time", return_value=past),
+            patch("django.utils.timezone.now", return_value=past_dt),
+        ):
+            return self.client.get(reverse(name, args=["analyse/foo"]))
+
+    def _assert_fresh_for(self, name, seconds):
+        self._plausible_answers(3)
+        self._get(name, age=seconds - 60)
+        self._plausible_answers(4)
+        self.assertEqual(list(self._get(name).json().values()), [3])
+        self.assertEqual(self.plausible.call_count, 1)
+
+    def _assert_refreshed_after(self, name, seconds):
+        self._plausible_answers(3)
+        self._get(name, age=seconds + 60)
+        self._plausible_answers(4)
+        self.assertEqual(list(self._get(name).json().values()), [4])
+
+    def test_favs_are_served_from_cache_for_an_hour(self):
+        self._assert_fresh_for("favs", self.HOUR)
+
+    def test_favs_are_refreshed_after_an_hour(self):
+        self._assert_refreshed_after("favs", self.HOUR)
+
+    def test_stats_are_served_from_cache_for_half_an_hour(self):
+        self._assert_fresh_for("stats", self.HOUR // 2)
+
+    def test_stats_are_refreshed_after_half_an_hour(self):
+        self._assert_refreshed_after("stats", self.HOUR // 2)
+
+    def test_stats_of_older_posts_stay_fresh_longer(self):
+        self.post_age.return_value = 100 * self.HOUR
+        self._assert_fresh_for("stats", 2 * self.HOUR + self.HOUR // 2)
+
+    def test_stats_of_very_old_posts_are_refreshed_daily(self):
+        self.post_age.return_value = 365 * 24 * self.HOUR
+        self._assert_refreshed_after("stats", 24 * self.HOUR)
+
+    def test_stats_of_posts_from_today_are_refreshed_after_five_minutes(self):
+        self.post_age.return_value = 2 * self.HOUR
+        self._assert_refreshed_after("stats", 5 * 60)
+
+    def test_stats_of_posts_from_today_are_cached_for_five_minutes(self):
+        self.post_age.return_value = 2 * self.HOUR
+        self._assert_fresh_for("stats", 5 * 60)
+
+    def test_app_and_website_share_one_cached_count(self):
+        # The app sends ?site=volksverpetzer.de, the website sends nothing.
+        self._plausible_answers(3)
+        for name in ("favs", "stats", "shares"):
+            with self.subTest(name):
+                self.plausible.reset_mock()
+                url = reverse(name, args=["analyse/foo"])
+                self.client.get(url)
+                self.client.get(url + "?site=volksverpetzer.de")
+                self.assertEqual(self.plausible.call_count, 1)
+
+    def test_sites_do_not_share_cached_counts(self):
+        for name in ("favs", "stats", "shares"):
+            with self.subTest(name):
+                url = reverse(name, args=["analyse/foo"])
+                self._plausible_answers(3)
+                self.client.get(url)
+                self._plausible_answers(4)
+                other = self.client.get(url + "?site=pruefpunkt.org")
+                self.assertEqual(list(other.json().values()), [4])
+
+    def test_shares_with_and_without_trailing_slash_stay_separate(self):
+        # Plausible records the path verbatim, so these are different pages.
+        self._plausible_answers(3)
+        self.client.get("/proxy/shares/25-folge-24")
+        self._plausible_answers(4)
+        other = self.client.get("/proxy/shares/25-folge-24/")
+        self.assertEqual(other.json(), {"events": 4})
+
+    def _regions(self, age=0):
+        past = time.time() - age
+        past_dt = timezone.now() - timedelta(seconds=age)
+        with (
+            patch("time.time", return_value=past),
+            patch("django.utils.timezone.now", return_value=past_dt),
+        ):
+            return self.client.get(reverse("regions"))
+
+    def _regions_answer(self, value):
+        self.plausible.return_value = MagicMock(
+            status_code=200,
+            json=lambda: {"results": [{"dimensions": ["DE-HB"], "metrics": [value]}]},
+        )
+
+    def test_regions_are_served_from_cache_for_an_hour(self):
+        self._regions_answer(68)
+        first = self._regions(age=self.HOUR - 60)
+        self._regions_answer(136)
+        response = self._regions()
+        self.assertEqual(response.content, first.content)
+        self.assertEqual(response["Content-Type"], "text/csv")
+        self.assertEqual(self.plausible.call_count, 1)
+
+    def test_regions_are_refreshed_after_an_hour(self):
+        self._regions_answer(68)
+        self._regions(age=self.HOUR + 60)
+        self._regions_answer(136)
+        self.assertIn("DE.HB,Bremen,20.0", self._regions().content.decode())
+
+    def test_old_regions_are_served_while_plausible_refuses(self):
+        self._regions_answer(68)
+        self._regions(age=6 * 24 * self.HOUR)
+        self._plausible_refuses()
+        with self.assertLogs("proxycache.services.analytics", "WARNING"):
+            response = self._regions()
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("DE.HB,Bremen,10.0", response.content.decode())
+
+    def test_old_counts_are_served_while_plausible_refuses(self):
+        for name in ("favs", "stats", "shares"):
+            with self.subTest(name):
+                reset_plausible_cooldown()
+                self._plausible_answers(3)
+                self._get(name, age=6 * 24 * self.HOUR)
+                self._plausible_refuses()
+                with self.assertLogs("proxycache.services.analytics", "WARNING"):
+                    response = self._get(name)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(list(response.json().values()), [3])
+
+
 class CacheUtilsTest(TestCase):
+    def test_persistent_cache_keeps_more_than_django_default_of_300(self):
+        from django.core.cache import caches
+
+        persistent = caches["persistent"]
+        persistent.clear()
+        self.addCleanup(persistent.clear)
+        for i in range(302):
+            persistent.set(f"count:{i:03}", i)
+        self.assertEqual(persistent.get("count:000"), 0)
+
     def test_cache_get_warms_memory_from_persistent(self):
         from django.core.cache import caches
         from vvp_app_server.cache_utils import cache_get
@@ -1835,8 +2017,8 @@ class PodcastFeedTest(TestCase):
 class AnalyticsLazyImportTest(TestCase):
     @patch("proxycache.services.analytics.time.time", return_value=1_704_067_200.0)
     @patch("proxycache.services.analytics.requests.get")
-    def test_get_delta_parses_wordpress_date_gmt_as_utc(self, mock_get, _now):
-        from proxycache.services.analytics import get_delta
+    def test_get_post_age_parses_wordpress_date_gmt_as_utc(self, mock_get, _now):
+        from proxycache.services.analytics import get_post_age
 
         # 1_704_067_200 is 2024-01-01T00:00:00Z; published 5000 s earlier.
         for date_gmt in (
@@ -1850,7 +2032,7 @@ class AnalyticsLazyImportTest(TestCase):
                     text="[...]",
                     json=lambda d=date_gmt: [{"date_gmt": d}],
                 )
-                self.assertEqual(get_delta("/some-post/"), 100)
+                self.assertEqual(get_post_age("/some-post/"), 5000)
 
     def test_url_loading_does_not_import_heavy_libraries(self):
         # Every process (Gunicorn and the qcluster worker) loads the URLconf;

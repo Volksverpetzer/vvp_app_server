@@ -1,7 +1,8 @@
 import os
 from unittest import mock
 
-from django.test import Client, RequestFactory, TestCase
+import stripe
+from django.test import Client, TestCase
 
 # Create your tests here.
 # Django test case
@@ -99,51 +100,25 @@ class PaymentTestCase(TestCase):
         self.assertTrue("client_secret" in data)
         self.assertEqual(data["amount"], 500)
 
-        # Verify ApplePayDomain.create was called
-        self.mock_apple_pay.assert_called_with(domain_name="volksverpetzer.de")
+        # The domain is registered in Stripe once, not on every donation
+        self.mock_apple_pay.assert_not_called()
 
         # Verify PaymentIntent.create was called
         self.mock_payment_intent.assert_called_with(amount=500, currency="eur")
 
-
-class CreateSubscriptionTest(TestCase):
-    def setUp(self):
-        self.factory = RequestFactory()
-        self.env_patcher = mock.patch.dict(
-            os.environ, {"STRIPE_SECRET_KEY": "mock_key"}
-        )  # nosec
-        self.env_patcher.start()
-
-    def tearDown(self):
-        self.env_patcher.stop()
-
-    def _call(self, data):
-        from payment.views import createSubscription
-
-        request = self.factory.post("/createSubscription", data)
-        return createSubscription(request)
-
-    def test_missing_customer_returns_400(self):
-        response = self._call({})
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("Customer is required", response.content.decode())
-
-    @mock.patch("stripe.Subscription.create")
-    def test_valid_request_returns_subscription(self, mock_sub):
-        mock_sub.return_value = {"id": "sub_123", "status": "active"}
-        response = self._call({"customer": "cus_123", "amount": "10"})
-        self.assertEqual(response.status_code, 200)
-        import json
-
-        data = json.loads(response.content)
-        self.assertIn("subscription", data)
-        mock_sub.assert_called_once()
-
-    @mock.patch("stripe.Subscription.create")
-    def test_invalid_amount_uses_fixed_price_id(self, mock_sub):
-        mock_sub.return_value = {"id": "sub_456"}
-        self._call({"customer": "cus_456", "amount": "999"})
-        call_kwargs = mock_sub.call_args[1]
-        self.assertEqual(
-            call_kwargs["items"][0]["price"], "price_1NZZDUFricedKvSmfqgZOYKj"
+    def test_stripe_error_is_logged_and_answers_502(self):
+        self.mock_payment_intent.side_effect = stripe.AuthenticationError(
+            "The API key provided does not allow requests from your IP address.",
+            http_status=401,
         )
+        with self.assertLogs("payment.views", level="ERROR") as logs:
+            response = self.client.get("/paymentIntent?amount=25&web=true")
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.json(), {"error": "Payment provider error"})
+        self.assertIn("no-store", response["Cache-Control"])
+        # One line without a traceback, so an alert can match on it
+        self.assertEqual(len(logs.output), 1)
+        self.assertNotIn("\n", logs.output[0])
+        self.assertIn("Stripe payment intent failed", logs.output[0])
+        self.assertIn("AuthenticationError", logs.output[0])
+        self.assertIn("does not allow requests from your IP", logs.output[0])

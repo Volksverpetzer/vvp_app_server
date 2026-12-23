@@ -215,6 +215,9 @@ CACHES = {
         "BACKEND": "django.core.cache.backends.db.DatabaseCache",
         "LOCATION": "cache_table",
         "TIMEOUT": 60 * 60 * 24 * 7,  # 7 days
+        # Beyond Django's default of 300, entries are dropped before they
+        # expire; over 1,000 different counts were requested within 3 hours.
+        "OPTIONS": {"MAX_ENTRIES": 20000},
     },
 }
 
@@ -314,11 +317,15 @@ Q_CLUSTER = {
     "name": "DjangORM",
     "workers": 1,
     "recycle": 200,
-    "max_attempts": 1,
+    # A failed task is repeated after `retry` seconds, at most twice. Push
+    # batches skip the devices that were already notified.
+    "max_attempts": 3,
     "timeout": 1800,
     "retry": 2400,
     "catch_up": False,
-    "bulk": 10,
+    # One task at a time: a container that shuts down keeps the tasks it took
+    # locked until `retry` has passed.
+    "bulk": 1,
     "orm": "default",
 }
 
