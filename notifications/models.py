@@ -33,5 +33,13 @@ class PushMessageLog(models.Model):
     id = models.CharField(max_length=256, primary_key=True)
     checked = models.BooleanField(default=False)
 
+    class Meta:
+        indexes = [
+            # For the dedup check before every push. Without it, PostgreSQL
+            # reads the whole push history of each device. Title isn't needed:
+            # the body (the headline) already narrows it down to one push.
+            models.Index(fields=["body"], name="pushmessagelog_body_idx"),
+        ]
+
     def __str__(self) -> str:
         return f"{self.title} ({self.id})"

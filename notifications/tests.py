@@ -1393,6 +1393,55 @@ class SendPushMessageRetryTest(TestCase):
                 self.assertEqual(len(session.requests), 2)
                 self.assertEqual(self._logged(), self._tokens(0, 3))
 
+    def _mixed_apps(self, *groups):
+        details = {
+            f"@owner/app{i}": [d.expo_token for d in group]
+            for i, group in enumerate(groups)
+        }
+        error = {"code": "PUSH_TOO_MANY_EXPERIENCE_IDS", "details": details}
+        return (400, {"errors": [error]})
+
+    def test_devices_of_another_app_are_left_out(self):
+        # Both orders: Expo lists the apps in no fixed order.
+        for stray_first in (True, False):
+            with self.subTest(stray_first=stray_first):
+                PushMessageLog.objects.all().delete()
+                groups = [self.devices[:2], self.devices[2:100]]
+                if not stray_first:
+                    groups.reverse()
+                session = FakeExpoSession({0: self._mixed_apps(*groups)})
+
+                with self.assertLogs("notifications.helper", "WARNING") as logs:
+                    self._send(session)
+
+                self.assertEqual([len(r) for r in session.requests], [100, 98, 100, 50])
+                self.assertEqual(self._logged(), self._tokens(2, 250))
+                self.assertIn(
+                    str([d.pk for d in self.devices[:2]]), "\n".join(logs.output)
+                )
+        self.sleep.assert_not_called()
+
+    def test_devices_of_another_app_stay_left_out_on_a_retry(self):
+        session = FakeExpoSession(
+            {0: self._mixed_apps(self.devices[:2], self.devices[2:100]), 1: 503}
+        )
+
+        self._send(session, self.devices[:100])
+
+        self.assertEqual([len(r) for r in session.requests], [100, 98, 98])
+        self.assertEqual(self._logged(), self._tokens(2, 100))
+
+    def test_mixed_apps_without_a_majority_fail(self):
+        from exponent_server_sdk import PushServerError
+
+        session = FakeExpoSession(
+            {0: self._mixed_apps(self.devices[:1], self.devices[1:2])}
+        )
+        with self.assertRaises(PushServerError):
+            self._send(session, self.devices[:2])
+        self.assertEqual(len(session.requests), 1)
+        self.assertEqual(self._logged(), set())
+
     def test_permanent_error_is_not_retried_and_other_requests_still_go_out(self):
         from exponent_server_sdk import PushServerError
 

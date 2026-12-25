@@ -206,16 +206,31 @@ def send_push_message(
     # retry would then notify those devices twice.
     for start in range(0, len(devices_to_notify), PushClient.DEFAULT_MAX_MESSAGE_COUNT):
         chunk = devices_to_notify[start : start + PushClient.DEFAULT_MAX_MESSAGE_COUNT]
+        other_app: set[str] = set()
         while True:
             # Look again before every attempt: devices may be gone since the
             # batch was scheduled, or another worker may have notified them
             # while this one was waiting.
-            pending = _still_to_notify(chunk, title, body)
+            pending = [
+                device
+                for device in _still_to_notify(chunk, title, body)
+                if device.expo_token not in other_app
+            ]
             if not pending:
                 break
             try:
                 responses = client.publish_multiple([build_message(d) for d in pending])
             except (PushServerError, RequestException) as exc:
+                rejected = _tokens_of_other_apps(exc) - other_app
+                if rejected:
+                    # Expo sent nothing. Repeat at once without those devices.
+                    other_app |= rejected
+                    logger.warning(
+                        "send_push_message: leaving out device(s) that belong to "
+                        "another app: ids=%s",
+                        [d.pk for d in pending if d.expo_token in rejected],
+                    )
+                    continue
                 delay = next(retry_delays, None) if _is_temporary(exc) else None
                 if delay is None:
                     logger.error(
@@ -266,6 +281,32 @@ def _still_to_notify(
             ~Exists(already_sent), pk__in=[d.pk for d in devices]
         ).order_by("pk")
     )
+
+
+def _tokens_of_other_apps(exc: Exception) -> set[str]:
+    """Tokens to leave out after Expo refused a request because it mixes apps.
+
+    Expo names the tokens of each app. The one with the most tokens is ours;
+    the others are stray registrations (e.g. Mimikama app devices in the
+    Volksverpetzer database). Empty for any other error or without a majority.
+    """
+    for error in getattr(exc, "errors", None) or []:
+        if (
+            not isinstance(error, dict)
+            or error.get("code") != "PUSH_TOO_MANY_EXPERIENCE_IDS"
+        ):
+            continue
+        details = error.get("details")
+        if not isinstance(details, dict):
+            continue
+        groups = sorted(
+            (tokens for tokens in details.values() if isinstance(tokens, list)),
+            key=len,
+            reverse=True,
+        )
+        if len(groups) > 1 and len(groups[0]) > len(groups[1]):
+            return {token for tokens in groups[1:] for token in tokens}
+    return set()
 
 
 def _is_temporary(exc: Exception) -> bool:
